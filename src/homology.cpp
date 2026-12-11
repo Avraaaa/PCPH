@@ -1628,9 +1628,30 @@ public:
     {
         auto start = Clock::now();
         threshold = vietorisRips::getThreshold(distanceMatrix, options);
+        auto h0 = Persistence::getH0(distanceMatrix, threshold);
+
+        // idea from: Bauer, Ripser (2021), sparse distance matrix below the threshold
+        // a dense coface search reads every vertex, a sparse one only the shortest neighbour list
+        int n = distanceMatrix.size();
+        size_t edges = h0.candidates.size() + h0.merges.size();
+#if defined(HOMOLOGY_FORCE_SPARSE)
+        // lets the tests run every input through one path or the other
+        bool sparse = true;
+#elif defined(HOMOLOGY_FORCE_DENSE)
+        bool sparse = false;
+#else
+        // measured crossover: sparse wins below about 40% of all pairs
+        // h0 alone never searches cofaces, so the graph would be built for nothing
+        bool sparse = options.max_dim >= 1 && edges < 0.35 * n * (n - 1.0) / 2;
+#endif
+        if (sparse)
+        {
+            SparseGraph source(n, h0);
+            return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
+        }
+
         DenseRips source(distanceMatrix, threshold);
-        return reduce(source, Persistence::getH0(distanceMatrix, threshold), options,
-                                 start, filtrationTime, cycles);
+        return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
     }
 
     static vector<Interval> reduction(int numberOfVertices, vector<Edge> edges, const Options &options,
@@ -2161,6 +2182,7 @@ private:
 
             auto vertices = table.decode(birth.second, dim);
             Entry earliest(numeric_limits<double>::infinity(), -1);
+            bool stopped = false;
             if constexpr (is_same_v<F, SparseGraph>)
             {
                 scanned.clear();
@@ -2177,11 +2199,11 @@ private:
                            {
                                // reuse the intersection when this column needs a heap
                                scanned.push_back(coface);
-                               return true;
                            }
 
                            // coface indices grow with the added vertex
-                           return coface.first != birth.first;
+                           stopped = coface.first == birth.first;
+                           return !stopped;
                        });
             if (earliest.second != -1 && earliest.first == birth.first &&
                 pivotOwner.emplace(earliest.second, offsets.size() - 1).second)
@@ -2202,7 +2224,8 @@ private:
             };
 
             record.assign(1, i);
-            if constexpr (is_same_v<F, SparseGraph>)
+            // an early stop leaves the scan incomplete
+            if (is_same_v<F, SparseGraph> && !stopped)
             {
                 for (const Entry &coface : scanned)
                 {
