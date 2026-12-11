@@ -1882,14 +1882,12 @@ private:
         }
         filtrationTime = Milliseconds(Clock::now() - start).count();
 
-        PivotMap<int> cleared;
-        vector<Entry> apparent;
-        PivotMap<int> apparentOwner;
+        // simplices of this dimension that are not columns, kept only to generate the next one
+        vector<Entry> others;
         for (int dim = 1; dim <= lastDim; dim++)
         {
             auto started = Clock::now();
-            auto pivots = reduceDimension(source, table, columns, dim, cleared, apparent, intervals,
-                                          std::move(apparentOwner));
+            auto pivots = reduceDimension(source, table, columns, dim, intervals);
             if (dim == 1 && timings)
             {
                 timings->dim_one = Milliseconds(Clock::now() - started).count();
@@ -1905,14 +1903,15 @@ private:
             }
 
             vector<Entry> next;
-            vector<Entry> nextApparent;
-            apparentOwner.clear();
+            vector<Entry> nextOthers;
+            // the top dimension generates nothing, so its non-columns need not be kept
+            bool keep = dim + 1 < lastDim;
             auto generate = [&](const vector<Entry> &faces)
             {
-                getNext(source, table, faces, dim, pivots, next, nextApparent, apparentOwner);
+                getNext(source, table, faces, dim, pivots, next, nextOthers, keep);
             };
             generate(columns);
-            generate(apparent);
+            generate(others);
             if (dim == 1)
             {
                 generate(mergeEdges);
@@ -1921,8 +1920,7 @@ private:
 
             sort(next.begin(), next.end());
             columns = std::move(next);
-            apparent = std::move(nextApparent);
-            cleared = std::move(pivots);
+            others = std::move(nextOthers);
         }
 
         return intervals;
@@ -2019,13 +2017,16 @@ private:
         return value;
     }
 
+    // sorts each new simplex into a column to reduce or, if it is cleared or in an apparent pair, a
+    // simplex kept only to generate the dimension above
+    // idea from: Bauer, Ripser (2021), apparent pairs recomputed rather than stored
     template <class F>
-    static void getNext(const F &source, const BinomialTable &table, const vector<Entry> &columns, int dim,
-                        const PivotMap<int> &cleared, vector<Entry> &next,
-                        vector<Entry> &apparent, PivotMap<int> &apparentOwner)
+    static void getNext(const F &source, const BinomialTable &table, const vector<Entry> &faces, int dim,
+                        const PivotMap<int> &pivots, vector<Entry> &next, vector<Entry> &others, bool keep)
     {
         vector<int64_t> prefix, suffix;
-        for (const Entry &entry : columns)
+        vector<int> facet;
+        for (const Entry &entry : faces)
         {
             auto vertices = table.decode(entry.second, dim);
             auto extended = vertices;
@@ -2034,32 +2035,111 @@ private:
             {
                 // appending the largest vertex leaves all other terms in place
                 Entry coface(value, entry.second + table.getCoefficient(v, dim + 2));
-                if (cleared.contains(coface.second))
-                {
-                    next.push_back(coface);
-                    return true;
-                }
-
                 extended.back() = v;
-                int64_t death = getApparentDeath(source, table, extended, value, prefix, suffix);
-                if (death == -1)
+                // a pivot or an apparent death of this dimension is cleared; in dimension one
+                // apparent deaths are already pivots, as emergent pairs
+                // the cheaper apparent-birth test goes first: about half of all simplices are births
+                bool column = !pivots.contains(coface.second) &&
+                              getApparentDeath(source, table, extended, value, prefix, suffix) == -1 &&
+                              (dim == 1 || getApparentFacet(source, table, extended, value, facet, prefix, suffix) == -1);
+                if (column)
                 {
                     next.push_back(coface);
                 }
-                else
+                else if (keep)
                 {
-                    if (apparent.size() == static_cast<size_t>(numeric_limits<int>::max()))
-                    {
-                        throw length_error("too many apparent pairs in one dimension");
-                    }
-                    // negative owners point to single-simplex records
-                    apparentOwner.emplace(death, -1 - static_cast<int>(apparent.size()));
-                    apparent.push_back(coface);
+                    others.push_back(coface);
                 }
                 return true;
             };
             source.getCofaces(vertices, entry.first, true, visit);
         }
+    }
+
+    // the facet that pairs apparently with this simplex, or -1
+    // idea from: Bauer, Matuszewski, Vejdemo-Johansson (2024), Prop. 5, a facet keeps the diameter
+    // exactly when it keeps a longest edge
+    template <class F>
+    static int64_t getApparentFacet(const F &source, const BinomialTable &table, const vector<int> &vertices,
+                                    double value, vector<int> &facet,
+                                    vector<int64_t> &prefix, vector<int64_t> &suffix)
+    {
+        int count = vertices.size();
+        // vertex pairs of the longest edges, read once rather than once per facet
+        array<pair<int, int>, 64> longest;
+        int found = 0;
+        for (int i = 0; i < count && found < 64; i++)
+        {
+            for (int j = 0; j < i && found < 64; j++)
+            {
+                if (source.getEdge(vertices[i], vertices[j]) == value)
+                {
+                    longest[found++] = {j, i};
+                }
+            }
+        }
+        if (found == 64)
+        {
+            // too many ties to track: fall back to computing each facet's diameter
+            found = -1;
+        }
+
+        // removing a smaller vertex gives a larger face index, so the first equal facet is the youngest
+        for (int removed = 0; removed < count; removed++)
+        {
+            bool keeps = false;
+            if (found >= 0)
+            {
+                for (int k = 0; k < found && !keeps; k++)
+                {
+                    keeps = longest[k].first != removed && longest[k].second != removed;
+                }
+            }
+            facet.clear();
+            for (int i = 0; i < count; i++)
+            {
+                if (i != removed)
+                {
+                    facet.push_back(vertices[i]);
+                }
+            }
+            if (found < 0)
+            {
+                keeps = getDiameter(source, facet) == value;
+            }
+            if (!keeps)
+            {
+                continue;
+            }
+
+            int64_t index = 0;
+            for (int i = 0; i < count - 1; i++)
+            {
+                index += table.getCoefficient(facet[i], i + 1);
+            }
+            int64_t self = 0;
+            for (int i = 0; i < count; i++)
+            {
+                self += table.getCoefficient(vertices[i], i + 1);
+            }
+            return getApparentDeath(source, table, facet, value, prefix, suffix) == self ? index : -1;
+        }
+        return -1;
+    }
+
+    template <class F>
+    static double getDiameter(const F &source, const vector<int> &vertices)
+    {
+        double value = -numeric_limits<double>::infinity();
+        int count = vertices.size();
+        for (int i = 0; i < count; i++)
+        {
+            for (int j = 0; j < i; j++)
+            {
+                value = max(value, source.getEdge(vertices[i], vertices[j]));
+            }
+        }
+        return value;
     }
 
     // leave the first odd entry on the heap so the next addition can cancel it
@@ -2310,11 +2390,14 @@ private:
     // idea from: Bauer (2021), implicit coboundary reduction
     template <class F>
     static PivotMap<int> reduceDimension(const F &source, const BinomialTable &table,
-                                         const vector<Entry> &columns, int dim,
-                                         const PivotMap<int> &cleared,
-                                         const vector<Entry> &apparent, vector<Interval> &intervals,
-                                         PivotMap<int> pivotOwner)
+                                         const vector<Entry> &columns, int dim, vector<Interval> &intervals)
     {
+        PivotMap<int> pivotOwner;
+        // apparent facets added to some column, referred to by negative records; one id per facet so
+        // that two additions of it cancel in saveRecord
+        vector<Entry> apparent;
+        PivotMap<int> apparentId;
+        vector<int> facet;
         if (columns.size() > static_cast<size_t>(numeric_limits<int>::max()))
         {
             throw length_error("too many columns in one dimension");
@@ -2329,11 +2412,6 @@ private:
         for (int i = static_cast<int>(columns.size()) - 1; i >= 0; i--)
         {
             const Entry &birth = columns[i];
-            if (cleared.contains(birth.second))
-            {
-                continue;
-            }
-
             auto vertices = table.decode(birth.second, dim);
             Entry earliest(numeric_limits<double>::infinity(), -1);
             bool stopped = false;
@@ -2359,8 +2437,18 @@ private:
                            stopped = coface.first == birth.first;
                            return !stopped;
                        });
+            // an apparent death is owned by its facet, so it cannot pair with this column
+            auto isApparent = [&](const Entry &death)
+            {
+                return dim > 1 && getApparentFacet(source, table, table.decode(death.second, dim + 1),
+                                                   death.first, facet, prefix, suffix) != -1;
+            };
+            // in dimension one nothing is apparent, so one insertion both tests and claims the pivot
+            int owner = offsets.size() - 1;
             if (earliest.second != -1 && earliest.first == birth.first &&
-                pivotOwner.emplace(earliest.second, offsets.size() - 1).second)
+                (dim == 1 ? pivotOwner.emplace(earliest.second, owner).second
+                          : !pivotOwner.contains(earliest.second) && !isApparent(earliest) &&
+                                pivotOwner.emplace(earliest.second, owner).second))
             {
                 records.push_back(i);
                 offsets.push_back(records.size());
@@ -2400,10 +2488,32 @@ private:
                     break;
                 }
 
-                int nextOwner = offsets.size() - 1;
-                auto [owner, inserted] = pivotOwner.emplace(pivot, nextOwner);
-                if (inserted)
+                const int *owner = pivotOwner.find(pivot);
+                if (!owner)
                 {
+                    int64_t paired = dim > 1 ? getApparentFacet(source, table, table.decode(pivot, dim + 1), value,
+                                                                facet, prefix, suffix)
+                                             : -1;
+                    if (paired != -1)
+                    {
+                        if (apparent.size() == static_cast<size_t>(numeric_limits<int>::max()))
+                        {
+                            throw length_error("too many apparent pairs in one dimension");
+                        }
+                        auto [id, added] = apparentId.emplace(paired, static_cast<int>(apparent.size()));
+                        if (added)
+                        {
+                            apparent.emplace_back(value, paired);
+                        }
+                        // the apparent facet has the pivot's value and its column is its coboundary
+                        add(table.decode(paired, dim), value);
+                        record.push_back(-1 - *id);
+                        continue;
+                    }
+                }
+                if (!owner)
+                {
+                    pivotOwner.emplace(pivot, offsets.size() - 1);
                     if (value > birth.first)
                     {
                         intervals.emplace_back(dim, birth.first, value, -1, -1, birth.second, pivot);
@@ -2415,14 +2525,6 @@ private:
                 }
 
                 int j = *owner;
-                if (j < 0)
-                {
-                    const Entry &entry = apparent[-1 - j];
-                    add(table.decode(entry.second, dim), entry.first);
-                    record.push_back(j);
-                    continue;
-                }
-
                 for (size_t k = offsets[j]; k < offsets[j + 1]; k++)
                 {
                     int simplex = records[k];
