@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -1617,6 +1618,159 @@ public:
 using Clock = chrono::steady_clock;
 using Milliseconds = chrono::duration<double, milli>;
 
+// open addressing with linear probing: no allocation per entry, and a lookup touches one cache line
+// keys are simplex indices, never negative, so -1 marks an empty slot
+template <class Value>
+class PivotMap
+{
+public:
+    PivotMap() = default;
+
+    // a moved-from map must be empty, not hold a count without slots
+    PivotMap(PivotMap &&other) noexcept
+    {
+        *this = std::move(other);
+    }
+
+    PivotMap &operator=(PivotMap &&other) noexcept
+    {
+        keys = std::move(other.keys);
+        values = std::move(other.values);
+        count = exchange(other.count, 0);
+        mask = exchange(other.mask, 0);
+        shift = exchange(other.shift, 64);
+        other.keys.clear();
+        other.values.clear();
+        return *this;
+    }
+
+    bool contains(int64_t key) const
+    {
+        return find(key) != nullptr;
+    }
+
+    const Value *find(int64_t key) const
+    {
+        if (key < 0 || count == 0)
+        {
+            return nullptr;
+        }
+
+        for (size_t slot = getSlot(key);; slot = (slot + 1) & mask)
+        {
+            if (keys[slot] == key)
+            {
+                return &values[slot];
+            }
+            if (keys[slot] == -1)
+            {
+                return nullptr;
+            }
+        }
+    }
+
+    Value at(int64_t key) const
+    {
+        const Value *value = find(key);
+        if (!value)
+        {
+            throw out_of_range("missing pivot");
+        }
+        return *value;
+    }
+
+    // inserts only if absent, and returns the stored value either way
+    pair<Value *, bool> emplace(int64_t key, Value value)
+    {
+        if (key < 0)
+        {
+            throw invalid_argument("negative pivot key");
+        }
+        if (Value *found = const_cast<Value *>(find(key)))
+        {
+            return {found, false};
+        }
+        // grow only for a new key, and keep the load at most 7/10 so probe runs stay short
+        if ((count + 1) * 10 > keys.size() * 7)
+        {
+            grow();
+        }
+
+        size_t slot = getSlot(key);
+        while (keys[slot] != -1)
+        {
+            slot = (slot + 1) & mask;
+        }
+        keys[slot] = key;
+        values[slot] = value;
+        count++;
+        return {&values[slot], true};
+    }
+
+    template <class Visit>
+    void forEach(Visit visit) const
+    {
+        for (size_t slot = 0; slot < keys.size(); slot++)
+        {
+            if (keys[slot] != -1)
+            {
+                visit(keys[slot], values[slot]);
+            }
+        }
+    }
+
+    size_t size() const
+    {
+        return count;
+    }
+
+    void clear()
+    {
+        keys = vector<int64_t>();
+        values = vector<Value>();
+        count = 0;
+        mask = 0;
+        shift = 64;
+    }
+
+private:
+    vector<int64_t> keys;
+    vector<Value> values;
+    size_t count = 0;
+    size_t mask = 0;
+    int shift = 64;
+
+    // idea from: Knuth, TAOCP vol. 3 (1998), section 6.4, multiplicative (Fibonacci) hashing
+    size_t getSlot(int64_t key) const
+    {
+        return static_cast<size_t>((static_cast<uint64_t>(key) * 0x9E3779B97F4A7C15ull) >> shift);
+    }
+
+    void grow()
+    {
+        size_t capacity = keys.empty() ? 16 : keys.size() * 2;
+        vector<int64_t> oldKeys = std::move(keys);
+        vector<Value> oldValues = std::move(values);
+        keys.assign(capacity, -1);
+        values.resize(capacity);
+        mask = capacity - 1;
+        shift = 64 - countr_zero(capacity);
+        for (size_t slot = 0; slot < oldKeys.size(); slot++)
+        {
+            if (oldKeys[slot] != -1)
+            {
+                size_t target = getSlot(oldKeys[slot]);
+                while (keys[target] != -1)
+                {
+                    target = (target + 1) & mask;
+                }
+                keys[target] = oldKeys[slot];
+                values[target] = oldValues[slot];
+            }
+        }
+    }
+};
+
 class Coboundary
 {
     using Entry = pair<double, int64_t>;
@@ -1728,9 +1882,9 @@ private:
         }
         filtrationTime = Milliseconds(Clock::now() - start).count();
 
-        unordered_map<int64_t, int> cleared;
+        PivotMap<int> cleared;
         vector<Entry> apparent;
-        unordered_map<int64_t, int> apparentOwner;
+        PivotMap<int> apparentOwner;
         for (int dim = 1; dim <= lastDim; dim++)
         {
             auto started = Clock::now();
@@ -1867,8 +2021,8 @@ private:
 
     template <class F>
     static void getNext(const F &source, const BinomialTable &table, const vector<Entry> &columns, int dim,
-                        const unordered_map<int64_t, int> &cleared, vector<Entry> &next,
-                        vector<Entry> &apparent, unordered_map<int64_t, int> &apparentOwner)
+                        const PivotMap<int> &cleared, vector<Entry> &next,
+                        vector<Entry> &apparent, PivotMap<int> &apparentOwner)
     {
         vector<int64_t> prefix, suffix;
         for (const Entry &entry : columns)
@@ -1936,22 +2090,22 @@ private:
     // idea from: Cufar and Virk (2023), involuted persistent homology
     template <class F>
     static void getCycles(const F &source, const BinomialTable &table,
-                          const unordered_map<int64_t, int> &deaths, const vector<H0Merge> &merges,
+                          const PivotMap<int> &deaths, const vector<H0Merge> &merges,
                           const vector<Interval> &intervals, vector<Cycle> &cycles, int shortRings)
     {
         // the cohomology pivot map also includes the zero-length pairs
         vector<Entry> triangles;
         triangles.reserve(deaths.size());
-        for (const auto &death : deaths)
-        {
-            auto v = table.decode(death.first, 2);
-            double value = max({source.getEdge(v[0], v[1]), source.getEdge(v[0], v[2]),
-                                source.getEdge(v[1], v[2])});
-            triangles.emplace_back(value, death.first);
-        }
+        deaths.forEach([&](int64_t death, int)
+                       {
+                           auto v = table.decode(death, 2);
+                           double value = max({source.getEdge(v[0], v[1]), source.getEdge(v[0], v[2]),
+                                               source.getEdge(v[1], v[2])});
+                           triangles.emplace_back(value, death);
+                       });
         sort(triangles.begin(), triangles.end());
 
-        unordered_map<int64_t, size_t> pivotOwner;
+        PivotMap<size_t> pivotOwner;
         vector<int64_t> records;
         vector<size_t> offsets{0};
         for (const Entry &triangle : triangles)
@@ -1968,9 +2122,9 @@ private:
 
             Entry pivot = getPivot(column);
             auto owner = pivotOwner.find(pivot.second);
-            while (owner != pivotOwner.end())
+            while (owner)
             {
-                size_t row = owner->second;
+                size_t row = *owner;
                 for (size_t k = offsets[row]; k < offsets[row + 1]; k++)
                 {
                     auto edge = table.decode(records[k], 1);
@@ -2155,11 +2309,11 @@ private:
     // idea from: de Silva, Morozov and Vejdemo-Johansson (2011), dualities in persistent (co)homology
     // idea from: Bauer (2021), implicit coboundary reduction
     template <class F>
-    static unordered_map<int64_t, int> reduceDimension(const F &source, const BinomialTable &table,
-                                                       const vector<Entry> &columns, int dim,
-                                                       const unordered_map<int64_t, int> &cleared,
-                                                       const vector<Entry> &apparent, vector<Interval> &intervals,
-                                                       unordered_map<int64_t, int> pivotOwner)
+    static PivotMap<int> reduceDimension(const F &source, const BinomialTable &table,
+                                         const vector<Entry> &columns, int dim,
+                                         const PivotMap<int> &cleared,
+                                         const vector<Entry> &apparent, vector<Interval> &intervals,
+                                         PivotMap<int> pivotOwner)
     {
         if (columns.size() > static_cast<size_t>(numeric_limits<int>::max()))
         {
@@ -2260,7 +2414,7 @@ private:
                     break;
                 }
 
-                int j = owner->second;
+                int j = *owner;
                 if (j < 0)
                 {
                     const Entry &entry = apparent[-1 - j];
