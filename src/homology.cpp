@@ -1,0 +1,2508 @@
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <queue>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifndef HOMOLOGY_NO_MAIN
+#include <exception>
+#include <fstream>
+#include <initializer_list>
+#endif
+
+using namespace std;
+
+class Point
+{
+public:
+    vector<double> coords;
+
+    Point(const vector<double> &coords)
+    {
+        this->coords = coords;
+    }
+
+    static double calcDistance(const Point &p1, const Point &p2)
+    {
+        double distance = 0.0;
+
+        for (int i = 0; i < static_cast<int>(p1.coords.size()); i++)
+        {
+            double diff = p2.coords[i] - p1.coords[i];
+            distance += diff * diff;
+        }
+
+        return sqrt(distance);
+    }
+};
+
+class Simplex
+{
+public:
+    double birth_time;
+    int dimension;
+    vector<int> vertices;
+    int64_t index = -1;
+
+    Simplex(double birth_time, int dimension, vector<int> vertices)
+    {
+        this->birth_time = birth_time;
+        this->dimension = dimension;
+        this->vertices = std::move(vertices);
+    }
+};
+
+class Interval
+{
+public:
+    int dimension;
+    double birth;
+    double death;
+    int birth_simplex;
+    int death_simplex;
+
+    int64_t birth_index;
+    int64_t death_index;
+
+    Interval(int dimension, double birth, double death, int birth_simplex, int death_simplex,
+             int64_t birth_index = -1, int64_t death_index = -1)
+    {
+        this->dimension = dimension;
+        this->birth = birth;
+        this->death = death;
+        this->birth_simplex = birth_simplex;
+        this->death_simplex = death_simplex;
+        this->birth_index = birth_index;
+        this->death_index = death_index;
+    }
+};
+
+class Cycle
+{
+public:
+    Interval interval;
+    vector<int> death_vertices;
+    vector<array<int, 2>> edges;
+
+    Cycle(const Interval &interval) : interval(interval)
+    {
+    }
+};
+
+class Options
+{
+public:
+    int max_dim = 1;
+    optional<double> threshold;
+    bool want_cycles = false;
+    int short_rings = 0;
+};
+
+class Edge
+{
+public:
+    int u;
+    int v;
+    double value;
+    int64_t index = -1;
+
+    Edge(int u, int v, double value)
+    {
+        this->u = u;
+        this->v = v;
+        this->value = value;
+    }
+
+    static void filter(vector<Edge> &edges, int numberOfVertices, double threshold)
+    {
+        auto end = edges.begin();
+        for (Edge &edge : edges)
+        {
+            if (edge.u > edge.v)
+            {
+                swap(edge.u, edge.v);
+            }
+
+            if (edge.u < 0 || edge.v >= numberOfVertices || edge.u == edge.v ||
+                !isfinite(edge.value) || edge.value < 0)
+            {
+                throw invalid_argument("invalid edge");
+            }
+
+            if (edge.value <= threshold)
+            {
+                *end++ = edge;
+            }
+        }
+        edges.erase(end, edges.end());
+
+        sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b)
+             {
+                 if (a.v != b.v)
+                 {
+                     return a.v < b.v;
+                 }
+                 if (a.u != b.u)
+                 {
+                     return a.u < b.u;
+                 }
+                 return a.value < b.value;
+             });
+        edges.erase(unique(edges.begin(), edges.end(), [](const Edge &a, const Edge &b)
+                                 {
+                                     return a.u == b.u && a.v == b.v;
+                                 }), edges.end());
+    }
+};
+
+class H0Merge
+{
+public:
+    Edge edge;
+    int birth_vertex;
+
+    H0Merge(const Edge &edge, int birth_vertex) : edge(edge)
+    {
+        this->birth_vertex = birth_vertex;
+    }
+};
+
+class H0Result
+{
+public:
+    vector<Interval> intervals;
+    vector<Edge> candidates;
+    vector<H0Merge> merges;
+};
+
+class BinomialTable
+{
+public:
+    BinomialTable() = default;
+
+    BinomialTable(int n, int64_t maxDim)
+    {
+        if (n < 0 || maxDim < 0)
+        {
+            throw invalid_argument("invalid binomial table size");
+        }
+
+        number_of_vertices = n;
+        int k = maxDim < n ? static_cast<int>(maxDim) + 1 : n;
+        if (choose(n, min(k, n / 2)) == -1)
+        {
+            throw overflow_error("combinatorial simplex indices exceed int64_t for this vertex count and maximum dimension");
+        }
+
+        coefficients.resize(static_cast<size_t>(k) + 1);
+        coefficients[0].resize(static_cast<size_t>(n) + 1, 1);
+
+        for (int i = 1; i <= k; i++)
+        {
+            auto &column = coefficients[i];
+            column.resize(static_cast<size_t>(n) + 1);
+
+            for (size_t v = i; v < column.size(); v++)
+            {
+                column[v] = column[v - 1] + coefficients[i - 1][v - 1];
+            }
+        }
+    }
+
+    // idea from: Knuth, the art of computer programming vol. 4a (2011)
+    int64_t encode(const vector<int> &vertices) const
+    {
+        if (vertices.empty() || vertices.size() >= coefficients.size())
+        {
+            throw invalid_argument("simplex dimension outside binomial table");
+        }
+
+        int previous = -1;
+        int64_t index = 0;
+
+        for (int i = 0; i < static_cast<int>(vertices.size()); i++)
+        {
+            int vertex = vertices[i];
+            if (vertex <= previous || vertex >= number_of_vertices)
+            {
+                throw invalid_argument("expected sorted, distinct simplex vertices in range");
+            }
+
+            index += coefficients[i + 1][vertex];
+            previous = vertex;
+        }
+        return index;
+    }
+
+    vector<int> decode(int64_t index, int dim) const
+    {
+        if (dim < 0 || static_cast<size_t>(dim) + 1 >= coefficients.size() ||
+            index < 0 || index >= coefficients[dim + 1][number_of_vertices])
+        {
+            throw out_of_range("simplex index or dimension outside binomial table");
+        }
+
+        vector<int> vertices(dim + 1);
+        int end = number_of_vertices;
+
+        for (int i = dim + 1; i > 0; i--)
+        {
+            const auto &column = coefficients[i];
+            auto first = column.begin();
+            int vertex = upper_bound(first + i - 1, first + end, index) - first - 1;
+            vertices[i - 1] = vertex;
+            index -= column[vertex];
+            end = vertex;
+        }
+        return vertices;
+    }
+
+    // the vertex and count are already in range during coface enumeration
+    int64_t getCoefficient(int vertex, int count) const
+    {
+        return coefficients[count][vertex];
+    }
+
+    static constexpr int64_t choose(int n, int k)
+    {
+        if (k < 0 || k > n)
+        {
+            return 0;
+        }
+
+        k = min(k, n - k);
+        int64_t result = 1;
+
+        // cancel the divisor before multiplying so the check needs no wider integer
+        for (int i = 1; i <= k; i++)
+        {
+            int factor = n - i + 1;
+            int divisor = gcd(factor, i);
+            result /= i / divisor;
+            factor /= divisor;
+
+            if (result > numeric_limits<int64_t>::max() / factor)
+            {
+                return -1;
+            }
+            result *= factor;
+        }
+        return result;
+    }
+
+private:
+    int number_of_vertices = 0;
+    vector<vector<int64_t>> coefficients;
+};
+
+static_assert(BinomialTable::choose(10, 3) == 120);
+
+class Input
+{
+public:
+    static vector<Point> loadFromFile(istream &file)
+    {
+        vector<Point> points;
+        string line;
+
+        while (getline(file, line))
+        {
+            vector<double> coords = readRow(line);
+
+            if (coords.empty())
+            {
+                continue;
+            }
+            if (!points.empty() && coords.size() != points.front().coords.size())
+            {
+                throw invalid_argument("dimension mismatch");
+            }
+
+            points.emplace_back(coords);
+        }
+
+        if (points.empty())
+        {
+            throw invalid_argument("no points");
+        }
+
+        cout << "number of points loaded: " << points.size() << endl;
+        return points;
+    }
+
+    static vector<double> loadWeights(istream &file)
+    {
+        vector<double> weights;
+        string line;
+        while (getline(file, line))
+        {
+            auto row = readRow(line);
+            if (row.size() != 1)
+            {
+                throw invalid_argument("expected one weight per line");
+            }
+            weights.push_back(row.front());
+        }
+        return weights;
+    }
+
+    static vector<Edge> loadEdges(istream &file, int &numberOfVertices)
+    {
+        vector<Edge> edges;
+        string line;
+        numberOfVertices = 0;
+
+        constexpr string_view spaces = " \t\r\n\f\v";
+        while (getline(file, line))
+        {
+            int u, v, integerWeight;
+            double value;
+            string_view row(line);
+            auto nextToken = [&]()
+            {
+                row.remove_prefix(min(row.find_first_not_of(spaces), row.size()));
+                auto token = row.substr(0, row.find_first_of(spaces));
+                row.remove_prefix(token.size());
+                if (token.starts_with('+') && !token.starts_with("+-") && !token.starts_with("++"))
+                {
+                    token.remove_prefix(1);
+                }
+                return token;
+            };
+
+            row.remove_prefix(min(row.find_first_not_of(spaces), row.size()));
+            if (row.empty() || row.front() == '#')
+            {
+                continue;
+            }
+
+            auto readInteger = [](string_view token, int &number)
+            {
+                const char *end = token.data() + token.size();
+                auto parsed = from_chars(token.data(), end, number);
+                return parsed.ec == errc{} && parsed.ptr == end;
+            };
+
+            if (!readInteger(nextToken(), u) || !readInteger(nextToken(), v))
+            {
+                throw invalid_argument("invalid edge");
+            }
+
+            auto weight = nextToken();
+            if (weight.empty() || row.find_first_not_of(spaces) != string_view::npos)
+            {
+                throw invalid_argument("invalid edge");
+            }
+
+            // parse integer weights directly, but preserve the sign of negative zero
+            if (weight.front() != '-' && readInteger(weight, integerWeight))
+            {
+                value = integerWeight;
+            }
+            else
+            {
+                // older libc++ has no floating-point from_chars
+                char *end;
+                value = strtod(weight.data(), &end);
+                if (end != weight.data() + weight.size() || weight.find_first_of("xX") != string_view::npos)
+                {
+                    throw invalid_argument("invalid edge");
+                }
+            }
+
+            int lastVertex = max(u, v);
+            if (u < 0 || v < 0 || u == v || lastVertex == numeric_limits<int>::max() ||
+                !isfinite(value) || value < 0)
+            {
+                throw invalid_argument("invalid edge");
+            }
+
+            numberOfVertices = max(numberOfVertices, lastVertex + 1);
+            edges.emplace_back(u, v, value);
+        }
+
+        return edges;
+    }
+
+private:
+    friend class DistanceMatrix;
+
+    static vector<double> readRow(const string &line)
+    {
+        istringstream ss(line);
+        vector<double> row;
+        double value;
+
+        while (ss >> ws && !ss.eof())
+        {
+            if (!(ss >> value) || !isfinite(value))
+            {
+                throw invalid_argument("invalid number");
+            }
+
+            row.push_back(value);
+        }
+
+        return row;
+    }
+};
+
+class DistanceMatrix
+{
+public:
+    // idea from: Bauer, Ripser (2021), packed distances
+    explicit DistanceMatrix(int n)
+    {
+        if (n < 0)
+        {
+            throw invalid_argument("invalid vertex count");
+        }
+        if (static_cast<uint64_t>(static_cast<int64_t>(n) * (n - 1LL) / 2) > distances.max_size())
+        {
+            throw length_error("distance matrix too large");
+        }
+
+        number_of_vertices = n;
+        distances.resize(rowStart(n));
+    }
+
+    static DistanceMatrix fromPoints(const vector<Point> &points)
+    {
+        int n = points.size();
+        DistanceMatrix distanceMatrix(n);
+
+        for (int i = 0; i < n; i++)
+        {
+            if (points[i].coords.size() != points.front().coords.size())
+            {
+                throw invalid_argument("dimension mismatch");
+            }
+
+            for (int j = 0; j < i; j++)
+            {
+                distanceMatrix.set(i, j, Point::calcDistance(points[i], points[j]));
+            }
+        }
+
+        return distanceMatrix;
+    }
+
+    static DistanceMatrix loadFromFile(istream &file)
+    {
+        DistanceMatrix distanceMatrix(0);
+        string line;
+
+        if (!getline(file, line))
+        {
+            throw invalid_argument("no distance matrix rows");
+        }
+
+        // a first empty row stands for vertex zero when there is no diagonal
+        bool hasDiagonal = line.find_first_not_of(" \t\r") != string::npos;
+        int n = 0;
+
+        do
+        {
+            replace(line.begin(), line.end(), ',', ' ');
+            auto row = Input::readRow(line);
+            if (row.empty())
+            {
+                continue;
+            }
+
+            if (n == numeric_limits<int>::max() || row.size() != static_cast<size_t>(n) + 1)
+            {
+                throw invalid_argument("expected a lower triangular distance matrix");
+            }
+
+            for (double distance : row)
+            {
+                if (distance < 0)
+                {
+                    throw invalid_argument("invalid distance");
+                }
+            }
+
+            hasDiagonal = hasDiagonal && row.back() == 0.0;
+            distanceMatrix.distances.insert(distanceMatrix.distances.end(), row.begin(), row.end());
+            n++;
+        }
+        while (getline(file, line));
+
+        if (hasDiagonal && n > 0)
+        {
+            for (int i = 1; i < n; i++)
+            {
+                size_t start = rowStart(i);
+                for (int j = 0; j < i; j++)
+                {
+                    distanceMatrix.distances[start + j] = distanceMatrix.distances[start + i + j];
+                }
+            }
+            distanceMatrix.distances.resize(rowStart(n));
+        }
+        else
+        {
+            if (n == numeric_limits<int>::max())
+            {
+                throw length_error("distance matrix too large");
+            }
+            n++;
+        }
+
+        distanceMatrix.number_of_vertices = n;
+        return distanceMatrix;
+    }
+
+    // idea from: Hickok et al. (2024), Anai et al. (2019), weighted rips with p = 1
+    // apply once to raw distances in place, using diameter units (twice the paper's t)
+    void applyWeights(span<const double> weights)
+    {
+        int n = size();
+        if (weights.size() != static_cast<size_t>(n))
+        {
+            throw invalid_argument("expected one weight per vertex");
+        }
+        bool hasWeight = false;
+        for (double weight : weights)
+        {
+            if (weight < 0 || !isfinite(2 * weight))
+            {
+                throw invalid_argument("invalid vertex weight");
+            }
+            hasWeight |= weight != 0.0;
+        }
+        if (!hasWeight)
+        {
+            return;
+        }
+
+        vector<double> transformed(distances.size());
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < i; j++)
+            {
+                double value = get(i, j) + weights[i] + weights[j];
+                if (!isfinite(value))
+                {
+                    throw out_of_range("filtration value out of range");
+                }
+                transformed[rowStart(i) + j] = max({value, 2 * weights[i], 2 * weights[j]});
+            }
+        }
+        births.resize(n);
+        transform(weights.begin(), weights.end(), births.begin(), bind_front(multiplies<double>{}, 2.0));
+        distances.swap(transformed);
+    }
+
+    int size() const
+    {
+        return number_of_vertices;
+    }
+
+    double get(int i, int j) const
+    {
+        if (i == j)
+        {
+            return births.empty() ? 0.0 : births[i];
+        }
+        if (i < j)
+        {
+            swap(i, j);
+        }
+        return distances[rowStart(i) + j];
+    }
+
+    // fill the lower triangle, where i > j
+    void set(int i, int j, double distance)
+    {
+        distances[rowStart(i) + j] = distance;
+    }
+
+private:
+    friend class Persistence;
+
+    int number_of_vertices;
+    vector<double> distances;
+    vector<double> births;
+
+    static size_t rowStart(int i)
+    {
+        return static_cast<size_t>(static_cast<long long>(i) * (i - 1LL) / 2);
+    }
+};
+
+class vietorisRips
+{
+    using Neighbours = vector<pair<int, double>>;
+
+public:
+    static vector<Simplex> filter(const vector<vector<double>> &distanceMatrix, const Options &options,
+                                  double &threshold, BinomialTable *table = nullptr)
+    {
+        int n = distanceMatrix.size();
+        DistanceMatrix packed(n);
+
+        for (int i = 0; i < n; i++)
+        {
+            if (static_cast<int>(distanceMatrix[i].size()) != i)
+            {
+                throw invalid_argument("expected a lower triangular distance matrix without the diagonal");
+            }
+
+            for (int j = 0; j < i; j++)
+            {
+                packed.set(i, j, distanceMatrix[i][j]);
+            }
+        }
+
+        return filter(packed, options, threshold, table);
+    }
+
+    static double getThreshold(const DistanceMatrix &distanceMatrix, const Options &options)
+    {
+        int n = distanceMatrix.size();
+        vector<double> maxDistance(n, 0.0);
+
+        for (int i = 0; i < n; i++)
+        {
+            maxDistance[i] = distanceMatrix.get(i, i);
+            for (int j = 0; j < i; j++)
+            {
+                double distance = distanceMatrix.get(i, j);
+                if (!isfinite(distance) || distance < 0)
+                {
+                    throw invalid_argument("invalid distance");
+                }
+
+                maxDistance[i] = max(maxDistance[i], distance);
+                maxDistance[j] = max(maxDistance[j], distance);
+            }
+        }
+
+        // all vertices are born by the time an enclosing vertex makes the flag complex a cone
+        double radius = n == 0 ? 0.0 : *min_element(maxDistance.begin(), maxDistance.end());
+        double threshold = options.threshold.value_or(radius);
+
+        if (!options.threshold)
+        {
+            cout << "Enclosing radius " << threshold << endl;
+        }
+
+        return threshold;
+    }
+
+    static vector<Simplex> filter(const DistanceMatrix &distanceMatrix, const Options &options,
+                                  double &threshold, BinomialTable *table = nullptr)
+    {
+        BinomialTable coefficients(distanceMatrix.size(), options.max_dim + 1LL);
+        threshold = getThreshold(distanceMatrix, options);
+        int n = distanceMatrix.size();
+        vector<Neighbours> neighbours(n);
+
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < i; j++)
+            {
+                double distance = distanceMatrix.get(i, j);
+                if (distance <= threshold)
+                {
+                    neighbours[j].emplace_back(i, distance);
+                }
+            }
+        }
+
+        return filterGraph(neighbours, options.max_dim, std::move(coefficients), table, &distanceMatrix, threshold);
+    }
+
+    static vector<Simplex> filter(int numberOfVertices, vector<Edge> edges, const Options &options,
+                                  double &threshold, BinomialTable *table = nullptr)
+    {
+        BinomialTable coefficients(numberOfVertices, options.max_dim + 1LL);
+
+        threshold = options.threshold.value_or(numeric_limits<double>::infinity());
+        vector<Neighbours> neighbours(numberOfVertices);
+
+        Edge::filter(edges, numberOfVertices, threshold);
+        for (const Edge &edge : edges)
+        {
+            neighbours[edge.u].emplace_back(edge.v, edge.value);
+        }
+
+        return filterGraph(neighbours, options.max_dim, std::move(coefficients), table);
+    }
+
+private:
+    static vector<Simplex> filterGraph(const vector<Neighbours> &neighbours, int maxDim,
+                                       BinomialTable coefficients, BinomialTable *table,
+                                       const DistanceMatrix *distances = nullptr, double threshold = 0.0)
+    {
+        if (maxDim < 0)
+        {
+            throw invalid_argument("invalid maxdim");
+        }
+
+        int n = neighbours.size();
+        vector<Simplex> filtration;
+
+        for (int i = 0; i < n; i++)
+        {
+            double birth = distances ? distances->get(i, i) : 0.0;
+            if (birth <= threshold)
+            {
+                vector<int> vertices{i};
+                grow(neighbours, neighbours[i], vertices, birth, maxDim, filtration);
+            }
+        }
+
+        for (Simplex &simplex : filtration)
+        {
+            simplex.index = coefficients.encode(simplex.vertices);
+        }
+
+        sort(filtration.begin(), filtration.end(), [](const Simplex &s1, const Simplex &s2)
+             {
+                 if (s1.birth_time != s2.birth_time)
+                 {
+                     return s1.birth_time < s2.birth_time;
+                 }
+                 if (s1.dimension != s2.dimension)
+                 {
+                     return s1.dimension < s2.dimension;
+                 }
+                 return s1.index < s2.index;
+             });
+
+        cout << "Filtration done, took " << filtration.size() << " simplices" << endl;
+
+        if (table)
+        {
+            *table = std::move(coefficients);
+        }
+        return filtration;
+    }
+
+    static void grow(const vector<Neighbours> &neighbours, const Neighbours &candidates,
+                     vector<int> &vertices, double birth, int maxDim, vector<Simplex> &filtration)
+    {
+        int dimension = static_cast<int>(vertices.size()) - 1;
+        filtration.emplace_back(birth, dimension, vertices);
+
+        if (dimension > maxDim)
+        {
+            return;
+        }
+
+        int n = candidates.size();
+
+        for (int i = 0; i < n; i++)
+        {
+            auto [vertex, value] = candidates[i];
+            Neighbours next;
+
+            // only keep larger vertices that are neighbours of the whole simplex
+            if (dimension < maxDim)
+            {
+                const auto &list = neighbours[vertex];
+                int j = i + 1;
+                int k = 0;
+                int count = list.size();
+
+                while (j < n && k < count)
+                {
+                    if (candidates[j].first < list[k].first)
+                    {
+                        j++;
+                    }
+                    else if (candidates[j].first > list[k].first)
+                    {
+                        k++;
+                    }
+                    else
+                    {
+                        next.emplace_back(list[k].first, max(candidates[j].second, list[k].second));
+                        j++;
+                        k++;
+                    }
+                }
+            }
+
+            vertices.push_back(vertex);
+            grow(neighbours, next, vertices, max(birth, value), maxDim, filtration);
+            vertices.pop_back();
+        }
+    }
+};
+
+class BoundaryMatrix
+{
+public:
+    static vector<vector<int>> getBoundaryMatrix(const vector<Simplex> &filtration, bool wantCycles = false,
+                                                 const BinomialTable *table = nullptr)
+    {
+        int n = filtration.size();
+        vector<vector<int>> boundaryMatrix(n);
+        int maxDim = 0;
+        int lastVertex = -1;
+
+        for (const Simplex &simplex : filtration)
+        {
+            maxDim = max(maxDim, simplex.dimension);
+            lastVertex = max(lastVertex, simplex.vertices.back());
+        }
+
+        BinomialTable coefficients;
+        if (!table)
+        {
+            if (lastVertex == numeric_limits<int>::max())
+            {
+                throw invalid_argument("vertex outside supported range");
+            }
+
+            coefficients = BinomialTable(lastVertex + 1, maxDim);
+            table = &coefficients;
+        }
+
+        // the same index can appear in different dimensions
+        vector<unordered_map<int64_t, int>> lookup(maxDim + 1);
+
+        for (int i = 0; i < n; i++)
+        {
+            const Simplex &simplex = filtration[i];
+            if (simplex.dimension == maxDim || (simplex.dimension == 0 && !wantCycles))
+            {
+                continue;
+            }
+
+            int64_t index = simplex.index == -1 ? table->encode(simplex.vertices) : simplex.index;
+            lookup[simplex.dimension].emplace(index, i);
+        }
+
+        vector<int> face;
+        for (int i = 0; i < n; i++)
+        {
+            const Simplex &simplex = filtration[i];
+            // only need edge boundaries for the cycle change of basis
+            if (simplex.dimension == 0 || (simplex.dimension == 1 && !wantCycles))
+            {
+                continue;
+            }
+
+            const auto &vertices = simplex.vertices;
+            auto &column = boundaryMatrix[i];
+            column.reserve(vertices.size());
+            face.assign(vertices.begin() + 1, vertices.end());
+
+            for (int j = 0; j < static_cast<int>(vertices.size()); j++)
+            {
+                column.push_back(lookup[simplex.dimension - 1].at(table->encode(face)));
+                if (j < static_cast<int>(face.size()))
+                {
+                    face[j] = vertices[j];
+                }
+            }
+            sort(column.begin(), column.end());
+        }
+        return boundaryMatrix;
+    }
+};
+
+class DisjointSet
+{
+public:
+    DisjointSet(int n, span<const double> births = {}) : parent(n), rank(n), oldest(n), births(births)
+    {
+        iota(parent.begin(), parent.end(), 0);
+        oldest = parent;
+    }
+
+    int find(int x)
+    {
+        if (parent[x] != x)
+        {
+            parent[x] = find(parent[x]);
+        }
+        return parent[x];
+    }
+
+    int unite(int x, int y)
+    {
+        int rootX = find(x);
+        int rootY = find(y);
+
+        if (rootX == rootY)
+        {
+            return -1;
+        }
+
+        int birth = max(oldest[rootX], oldest[rootY]);
+        int survivor = min(oldest[rootX], oldest[rootY]);
+        if (!births.empty() && pair(births[birth], birth) < pair(births[survivor], survivor))
+        {
+            swap(birth, survivor);
+        }
+
+        if (rank[rootX] < rank[rootY])
+        {
+            swap(rootX, rootY);
+        }
+
+        parent[rootY] = rootX;
+        oldest[rootX] = survivor;
+
+        if (rank[rootX] == rank[rootY])
+        {
+            rank[rootX]++;
+        }
+
+        return birth;
+    }
+
+private:
+    vector<int> parent;
+    vector<int> rank;
+    vector<int> oldest;
+    span<const double> births;
+};
+
+class Persistence
+{
+public:
+    static vector<Interval> reduction(vector<vector<int>> &B, const vector<Simplex> &filtration,
+                                      const Options &options, vector<Cycle> &cycles)
+    {
+        int n = B.size();
+        int topDim = 0;
+
+        for (const Simplex &simplex : filtration)
+        {
+            topDim = max(topDim, simplex.dimension);
+        }
+
+        vector<vector<int>> columns(topDim + 1);
+
+        for (int i = 0; i < n; i++)
+        {
+            columns[filtration[i].dimension].push_back(i);
+        }
+
+        vector<int> lowOfColumn(n, -1);
+        vector<int> lowestRowToColumn(n, -1);
+        vector<vector<int>> V;
+        cycles.clear();
+
+        if (options.want_cycles)
+        {
+            V.resize(n);
+        }
+
+        // idea from: Chen and Kerber (2011), clearing
+        for (int dim = topDim; dim >= 2; dim--)
+        {
+            for (int col : columns[dim])
+            {
+                if (lowestRowToColumn[col] != -1)
+                {
+                    B[col].clear();
+                    continue;
+                }
+
+                int temp_low = getLow(B, col);
+
+                while (temp_low != -1 && lowestRowToColumn[temp_low] != -1)
+                {
+                    int src = lowestRowToColumn[temp_low];
+                    xorColumn(B, src, col);
+                    temp_low = getLow(B, col);
+                }
+
+                lowOfColumn[col] = temp_low;
+                if (temp_low != -1)
+                {
+                    lowestRowToColumn[temp_low] = col;
+                }
+            }
+        }
+
+        if (topDim >= 1)
+        {
+            DisjointSet dsu(columns[0].size());
+            unordered_map<int, int> vertexOrder;
+            for (int i = 0; i < static_cast<int>(columns[0].size()); i++)
+            {
+                vertexOrder.emplace(filtration[columns[0][i]].vertices[0], i);
+            }
+
+            for (int col : columns[1])
+            {
+                const auto &vertices = filtration[col].vertices;
+                int birth = dsu.unite(vertexOrder.at(vertices[0]), vertexOrder.at(vertices[1]));
+                if (birth != -1)
+                {
+                    int row = columns[0][birth];
+                    lowOfColumn[col] = row;
+                    lowestRowToColumn[row] = col;
+                }
+            }
+        }
+
+        // reduce edge columns only when we need the change of basis for infinite h1
+        if (options.want_cycles && options.max_dim >= 1 && topDim >= 1)
+        {
+            vector<int> edgePivot(n, -1);
+
+            for (int col : columns[1])
+            {
+                if (lowestRowToColumn[col] != -1)
+                {
+                    continue;
+                }
+
+                V[col].push_back(col);
+                int temp_low = getLow(B, col);
+
+                while (temp_low != -1 && edgePivot[temp_low] != -1)
+                {
+                    int src = edgePivot[temp_low];
+                    xorColumn(B, src, col);
+                    xorColumn(V, src, col);
+                    temp_low = getLow(B, col);
+                }
+
+                if (temp_low != -1)
+                {
+                    edgePivot[temp_low] = col;
+                }
+            }
+        }
+
+        vector<Interval> intervals;
+
+        BinomialTable coefficients;
+        if (any_of(filtration.begin(), filtration.end(), [](const Simplex &simplex)
+                   {
+                       return simplex.index == -1;
+                   }))
+        {
+            int lastVertex = -1;
+            for (const Simplex &simplex : filtration)
+            {
+                lastVertex = max(lastVertex, simplex.vertices.back());
+            }
+            coefficients = BinomialTable(lastVertex + 1, topDim);
+        }
+
+        auto getIndex = [&](int row)
+        {
+            const auto &simplex = filtration[row];
+            return simplex.index == -1 ? coefficients.encode(simplex.vertices) : simplex.index;
+        };
+
+        // finite intervals
+        for (int death = 0; death < n; death++)
+        {
+            int birth = lowOfColumn[death];
+            if (birth != -1 && filtration[birth].dimension <= options.max_dim)
+            {
+                intervals.emplace_back(filtration[birth].dimension, filtration[birth].birth_time,
+                                       filtration[death].birth_time, birth, death, getIndex(birth), getIndex(death));
+            }
+        }
+
+        // infinite intervals
+        for (int birth = 0; birth < n; birth++)
+        {
+            int dim = filtration[birth].dimension;
+            if (dim > options.max_dim || lowOfColumn[birth] != -1 || lowestRowToColumn[birth] != -1)
+            {
+                continue;
+            }
+
+            intervals.emplace_back(dim, filtration[birth].birth_time,
+                                   numeric_limits<double>::infinity(), birth, -1, getIndex(birth), -1);
+        }
+
+        if (options.want_cycles)
+        {
+            for (const Interval &interval : intervals)
+            {
+                if (interval.dimension != 1)
+                {
+                    continue;
+                }
+
+                Cycle &cycle = cycles.emplace_back(interval);
+                int death = interval.death_simplex;
+                const auto &edges = death == -1 ? V[interval.birth_simplex] : B[death];
+
+                if (death != -1)
+                {
+                    cycle.death_vertices = filtration[death].vertices;
+                }
+
+                for (int edge : edges)
+                {
+                    const auto &vertices = filtration[edge].vertices;
+                    cycle.edges.push_back({vertices[0], vertices[1]});
+                }
+            }
+        }
+
+        return intervals;
+    }
+
+    static H0Result getH0(int numberOfVertices, vector<Edge> edges, double threshold = numeric_limits<double>::infinity())
+    {
+        if (numberOfVertices < 0)
+        {
+            throw invalid_argument("invalid vertex count");
+        }
+
+        Edge::filter(edges, numberOfVertices, threshold);
+        return mergeEdges(numberOfVertices, std::move(edges));
+    }
+
+    static H0Result getH0(const DistanceMatrix &distanceMatrix, double threshold)
+    {
+        int n = distanceMatrix.size();
+        vector<Edge> edges;
+
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < i; j++)
+            {
+                double distance = distanceMatrix.get(i, j);
+                if (!isfinite(distance) || distance < 0)
+                {
+                    throw invalid_argument("invalid distance");
+                }
+
+                if (distance <= threshold)
+                {
+                    edges.emplace_back(j, i, distance);
+                }
+            }
+        }
+
+        return mergeEdges(n, std::move(edges), distanceMatrix.births, threshold);
+    }
+
+    static vector<int> getIntervalVertices(const Interval &interval, const BinomialTable &table, bool death)
+    {
+        int64_t index = death ? interval.death_index : interval.birth_index;
+        if (index == -1)
+        {
+            return {};
+        }
+
+        return table.decode(index, interval.dimension + death);
+    }
+
+    static void printIntervals(const vector<Interval> &intervals, ostream &file, bool useful = false)
+    {
+        for (const Interval &interval : intervals)
+        {
+            if (useful && interval.death - interval.birth <= 1e-6)
+            {
+                continue;
+            }
+
+            // enough room for the dimension and two doubles in general format
+            char line[96];
+            char *end = line + sizeof(line);
+            line[0] = 'H';
+            char *next = to_chars(line + 1, end, interval.dimension).ptr;
+            next = copy_n(" : (", 4, next);
+            next = to_chars(next, end, interval.birth, chars_format::general, numeric_limits<double>::max_digits10).ptr;
+            next = copy_n(", ", 2, next);
+            next = to_chars(next, end, interval.death, chars_format::general, numeric_limits<double>::max_digits10).ptr;
+            *next++ = ')';
+            *next++ = '\n';
+            file.write(line, next - line);
+        }
+    }
+
+    static void printBettiNumbers(const vector<Interval> &intervals, int maxDim, double threshold, ostream &file)
+    {
+        vector<int> totalIntervals(maxDim + 1, 0);
+        vector<int> killedIntervals(maxDim + 1, 0);
+        vector<int> bettiNumbers(maxDim + 1, 0);
+
+        for (const Interval &interval : intervals)
+        {
+            int dimension = interval.dimension;
+            totalIntervals[dimension]++;
+
+            if (isfinite(interval.death))
+            {
+                killedIntervals[dimension]++;
+            }
+            if (interval.birth <= threshold && (threshold < interval.death || isinf(interval.death)))
+            {
+                bettiNumbers[dimension]++;
+            }
+        }
+
+        file << "interval counts\n";
+
+        for (int i = 0; i <= maxDim; i++)
+        {
+            file << "H" << i << " total intervals created : " << totalIntervals[i] << '\n';
+            file << "H" << i << " intervals killed : " << killedIntervals[i] << '\n';
+        }
+
+        file << "\nbetti numbers\n";
+
+        for (int i = 0; i <= maxDim; i++)
+        {
+            file << "B" << i << " : " << bettiNumbers[i] << '\n';
+            cout << "B" << i << " : " << bettiNumbers[i] << endl;
+        }
+    }
+
+    static void printCycles(const vector<Cycle> &cycles, ostream &file)
+    {
+        file << setprecision(numeric_limits<double>::max_digits10);
+
+        double eps = 1e-6;
+
+        for (const Cycle &cycle : cycles)
+        {
+            // same rule as useful_intervals, zero length loops are just noise
+            if (cycle.interval.death - cycle.interval.birth <= eps)
+            {
+                continue;
+            }
+
+            file << "H1 " << cycle.interval.birth << ' ' << cycle.interval.death << " | death simplex:";
+            for (int vertex : cycle.death_vertices)
+            {
+                file << ' ' << vertex;
+            }
+
+            file << " | edges:";
+            for (const auto &edge : cycle.edges)
+            {
+                file << ' ' << edge[0] << '-' << edge[1];
+            }
+            file << '\n';
+        }
+    }
+
+private:
+    // idea from: Kruskal (1956), shortest spanning subtree
+    static H0Result mergeEdges(int numberOfVertices, vector<Edge> edges, span<const double> births = {},
+                               double threshold = numeric_limits<double>::infinity())
+    {
+        for (Edge &edge : edges)
+        {
+            // the edge index is C(v, 2) + u
+            int64_t v = edge.v;
+            edge.index = v * (v - 1) / 2 + edge.u;
+        }
+
+        sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b)
+             {
+                 if (a.value != b.value)
+                 {
+                     return a.value < b.value;
+                 }
+                 return a.index < b.index;
+             });
+
+        DisjointSet dsu(numberOfVertices, births);
+        H0Result result;
+        vector<bool> killed(numberOfVertices, false);
+
+        for (const Edge &edge : edges)
+        {
+            int birth = dsu.unite(edge.u, edge.v);
+            if (birth == -1)
+            {
+                result.candidates.push_back(edge);
+            }
+            else
+            {
+                killed[birth] = true;
+                result.merges.emplace_back(edge, birth);
+                double time = births.empty() ? 0.0 : births[birth];
+                result.intervals.emplace_back(0, time, edge.value, birth, -1, birth, edge.index);
+            }
+        }
+
+        for (int i = 0; i < numberOfVertices; i++)
+        {
+            double time = births.empty() ? 0.0 : births[i];
+            if (!killed[i] && time <= threshold)
+            {
+                result.intervals.emplace_back(0, time, numeric_limits<double>::infinity(), i, -1, i, -1);
+            }
+        }
+        return result;
+    }
+
+    static int getLow(const vector<vector<int>> &B, int col)
+    {
+        if (B[col].empty())
+        {
+            return -1;
+        }
+        return B[col].back();
+    }
+
+    static void xorColumn(vector<vector<int>> &B, int src, int dest)
+    {
+        vector<int> temp;
+
+        set_symmetric_difference(B[src].begin(), B[src].end(), B[dest].begin(), B[dest].end(), back_inserter(temp));
+
+        B[dest].swap(temp);
+    }
+};
+
+class DenseRips
+{
+public:
+    DenseRips(const DistanceMatrix &distanceMatrix, double threshold)
+        : distances(distanceMatrix), threshold(threshold)
+    {
+    }
+
+    int size() const
+    {
+        return distances.size();
+    }
+
+    double getEdge(int u, int v) const
+    {
+        return distances.get(u, v);
+    }
+
+    template <class Visit>
+    void visitNeighbours(int u, Visit visit) const
+    {
+        for (int v = 0; v < size(); v++)
+        {
+            if (v != u && !visit(v, getEdge(u, v)))
+            {
+                return;
+            }
+        }
+    }
+
+    // visit vertices in order and stop when the visitor returns false
+    template <class Visit>
+    void getCofaces(const vector<int> &vertices, double value, bool forward, Visit visit) const
+    {
+        int next = 0;
+        int count = vertices.size();
+
+        for (int v = forward ? vertices.back() + 1 : 0; v < size(); v++)
+        {
+            if (!forward && next < count && v == vertices[next])
+            {
+                next++;
+                continue;
+            }
+
+            double birth = value;
+            for (int u : vertices)
+            {
+                birth = max(birth, getEdge(u, v));
+                if (birth > threshold)
+                {
+                    break;
+                }
+            }
+
+            if (birth <= threshold && !visit(v, birth))
+            {
+                return;
+            }
+        }
+    }
+
+private:
+    const DistanceMatrix &distances;
+    double threshold;
+};
+
+class SparseGraph
+{
+public:
+    SparseGraph(int n, const H0Result &h0) : offsets(static_cast<size_t>(n) + 1)
+    {
+        for (const Edge &edge : h0.candidates)
+        {
+            offsets[edge.u + 1]++;
+            offsets[edge.v + 1]++;
+        }
+        for (const H0Merge &merge : h0.merges)
+        {
+            offsets[merge.edge.u + 1]++;
+            offsets[merge.edge.v + 1]++;
+        }
+        for (int i = 0; i < n; i++)
+        {
+            offsets[i + 1] += offsets[i];
+        }
+
+        neighbours.resize(offsets.back());
+        auto next = offsets;
+        for (const Edge &edge : h0.candidates)
+        {
+            addEdge(edge, next);
+        }
+        for (const H0Merge &merge : h0.merges)
+        {
+            addEdge(merge.edge, next);
+        }
+        for (int i = 0; i < n; i++)
+        {
+            sort(neighbours.begin() + offsets[i], neighbours.begin() + offsets[i + 1]);
+        }
+    }
+
+    int size() const
+    {
+        return offsets.size() - 1;
+    }
+
+    double getEdge(int u, int v) const
+    {
+        const auto &list = getNeighbours(u);
+        auto it = findVertex(list.begin(), list.end(), v);
+        return it != list.end() && it->first == v ? weights[it->second] : numeric_limits<double>::infinity();
+    }
+
+    template <class Visit>
+    void visitNeighbours(int u, Visit visit) const
+    {
+        for (auto [v, weight] : getNeighbours(u))
+        {
+            if (!visit(v, weights[weight]))
+            {
+                return;
+            }
+        }
+    }
+
+    template <class Visit>
+    void getCofaces(const vector<int> &vertices, double value, bool forward, Visit visit) const
+    {
+        int first = 0;
+        int count = vertices.size();
+        for (int i = 1; i < count; i++)
+        {
+            if (getNeighbours(vertices[i]).size() < getNeighbours(vertices[first]).size())
+            {
+                first = i;
+            }
+        }
+
+        // start with the shortest list and move the other lists only forward
+        const auto &list = getNeighbours(vertices[first]);
+        int start = forward ? vertices.back() + 1 : 0;
+        vector<List::iterator> positions;
+        positions.reserve(count);
+        for (int u : vertices)
+        {
+            const auto &other = getNeighbours(u);
+            positions.push_back(findVertex(other.begin(), other.end(), start));
+        }
+
+        for (auto it = positions[first]; it != list.end(); it++)
+        {
+            auto [v, weight] = *it;
+            double birth = max(value, weights[weight]);
+            bool shared = true;
+
+            for (int i = 0; i < count; i++)
+            {
+                if (i == first)
+                {
+                    continue;
+                }
+
+                auto end = getNeighbours(vertices[i]).end();
+                auto &position = positions[i];
+                position = findVertex(position, end, v);
+                if (position == end)
+                {
+                    return;
+                }
+                if (position->first != v)
+                {
+                    shared = false;
+                    break;
+                }
+                birth = max(birth, weights[position->second]);
+            }
+
+            if (shared && !visit(v, birth))
+            {
+                return;
+            }
+        }
+    }
+
+private:
+    using List = span<const pair<int, uint32_t>>;
+    vector<size_t> offsets;
+    vector<pair<int, uint32_t>> neighbours;
+    vector<double> weights;
+
+    List getNeighbours(int u) const
+    {
+        return List(neighbours).subspan(offsets[u], offsets[u + 1] - offsets[u]);
+    }
+
+    void addEdge(const Edge &edge, vector<size_t> &next)
+    {
+        // each h0 list is sorted by weight, so equal weights can share a slot
+        if (weights.empty() || weights.back() != edge.value ||
+            signbit(weights.back()) != signbit(edge.value))
+        {
+            if (weights.size() == numeric_limits<uint32_t>::max())
+            {
+                throw length_error("too many sparse edge weights");
+            }
+            weights.push_back(edge.value);
+        }
+
+        uint32_t weight = weights.size() - 1;
+        neighbours[next[edge.u]++] = {edge.v, weight};
+        neighbours[next[edge.v]++] = {edge.u, weight};
+    }
+
+    static List::iterator findVertex(List::iterator begin, List::iterator end, int vertex)
+    {
+        return lower_bound(begin, end, vertex, [](const auto &entry, int v)
+                                {
+                                    return entry.first < v;
+                                });
+    }
+};
+
+class SparseTimings
+{
+public:
+    double h0 = 0.0;
+    double neighbours = 0.0;
+    double dim_one = 0.0;
+};
+
+using Clock = chrono::steady_clock;
+using Milliseconds = chrono::duration<double, milli>;
+
+class Coboundary
+{
+    using Entry = pair<double, int64_t>;
+    using Heap = priority_queue<Entry, vector<Entry>, greater<Entry>>;
+
+public:
+    static vector<Interval> reduction(const DistanceMatrix &distanceMatrix, const Options &options,
+                                      double &threshold, double &filtrationTime, vector<Cycle> *cycles = nullptr)
+    {
+        auto start = Clock::now();
+        threshold = vietorisRips::getThreshold(distanceMatrix, options);
+        DenseRips source(distanceMatrix, threshold);
+        return reduce(source, Persistence::getH0(distanceMatrix, threshold), options,
+                                 start, filtrationTime, cycles);
+    }
+
+    static vector<Interval> reduction(int numberOfVertices, vector<Edge> edges, const Options &options,
+                                      double &threshold, double &filtrationTime, SparseTimings *timings = nullptr,
+                                      vector<Cycle> *cycles = nullptr)
+    {
+        auto start = Clock::now();
+        threshold = options.threshold.value_or(numeric_limits<double>::infinity());
+        auto h0 = Persistence::getH0(numberOfVertices, std::move(edges), threshold);
+        auto merged = Clock::now();
+        SparseGraph source(numberOfVertices, h0);
+        if (timings)
+        {
+            timings->h0 = Milliseconds(merged - start).count();
+            timings->neighbours = Milliseconds(Clock::now() - merged).count();
+            timings->dim_one = 0.0;
+        }
+        return reduce(source, std::move(h0), options, start, filtrationTime, cycles, timings);
+    }
+
+private:
+    template <class F>
+    static vector<Interval> reduce(const F &source, H0Result h0, const Options &options, Clock::time_point start,
+                                   double &filtrationTime, vector<Cycle> *cycles, SparseTimings *timings = nullptr)
+    {
+        if (cycles)
+        {
+            cycles->clear();
+        }
+        if (!options.want_cycles)
+        {
+            cycles = nullptr;
+        }
+
+        int maxDim = options.max_dim;
+        if (maxDim < 0)
+        {
+            throw invalid_argument("invalid maxdim");
+        }
+
+        BinomialTable table(source.size(), maxDim + 1LL);
+        vector<Entry> columns;
+        vector<Entry> mergeEdges;
+        int lastDim = min(maxDim, source.size() - 1);
+
+        if (lastDim >= 1)
+        {
+            columns.reserve(h0.candidates.size());
+            for (const Edge &edge : h0.candidates)
+            {
+                columns.emplace_back(edge.value, edge.index);
+            }
+        }
+
+        if (lastDim > 1)
+        {
+            for (const H0Merge &merge : h0.merges)
+            {
+                mergeEdges.emplace_back(merge.edge.value, merge.edge.index);
+            }
+        }
+
+        cout << "Filtration done, took " << h0.candidates.size() + h0.merges.size() << " edges" << endl;
+        vector<Interval> intervals = std::move(h0.intervals);
+        auto merges = cycles && lastDim >= 1 ? std::move(h0.merges) : vector<H0Merge>();
+        h0 = H0Result();
+        if constexpr (is_same_v<F, SparseGraph>)
+        {
+            if (lastDim == 1)
+            {
+                // at most one more bar per edge column
+                intervals.reserve(intervals.size() + columns.size());
+            }
+        }
+        filtrationTime = Milliseconds(Clock::now() - start).count();
+
+        unordered_map<int64_t, int> cleared;
+        vector<Entry> apparent;
+        unordered_map<int64_t, int> apparentOwner;
+        for (int dim = 1; dim <= lastDim; dim++)
+        {
+            auto started = Clock::now();
+            auto pivots = reduceDimension(source, table, columns, dim, cleared, apparent, intervals,
+                                          std::move(apparentOwner));
+            if (dim == 1 && timings)
+            {
+                timings->dim_one = Milliseconds(Clock::now() - started).count();
+            }
+            if (dim == 1 && cycles)
+            {
+                getCycles(source, table, pivots, merges, intervals, *cycles, options.short_rings);
+                merges = vector<H0Merge>();
+            }
+            if (dim == lastDim)
+            {
+                break;
+            }
+
+            vector<Entry> next;
+            vector<Entry> nextApparent;
+            apparentOwner.clear();
+            auto generate = [&](const vector<Entry> &faces)
+            {
+                getNext(source, table, faces, dim, pivots, next, nextApparent, apparentOwner);
+            };
+            generate(columns);
+            generate(apparent);
+            if (dim == 1)
+            {
+                generate(mergeEdges);
+                mergeEdges = vector<Entry>();
+            }
+
+            sort(next.begin(), next.end());
+            columns = std::move(next);
+            apparent = std::move(nextApparent);
+            cleared = std::move(pivots);
+        }
+
+        return intervals;
+    }
+
+    static void getSums(const BinomialTable &table, const vector<int> &vertices,
+                        vector<int64_t> &prefix, vector<int64_t> &suffix)
+    {
+        int count = vertices.size();
+        prefix.resize(count + 1);
+        suffix.resize(count + 1);
+        prefix[0] = 0;
+        suffix[count] = 0;
+        for (int i = 0; i < count; i++)
+        {
+            prefix[i + 1] = prefix[i] + table.getCoefficient(vertices[i], i + 1);
+            int j = count - i - 1;
+            suffix[j] = suffix[j + 1] + table.getCoefficient(vertices[j], j + 2);
+        }
+    }
+
+    template <class F, class Visit>
+    static void getCofaces(const F &source, const BinomialTable &table, const vector<int> &vertices,
+                           double birth, vector<int64_t> &prefix, vector<int64_t> &suffix, Visit visit)
+    {
+        int count = vertices.size();
+        if (count == source.size())
+        {
+            return;
+        }
+
+        getSums(table, vertices, prefix, suffix);
+        int position = 0;
+        source.getCofaces(vertices, birth, false, [&](int v, double value)
+                          {
+                              while (position < count && vertices[position] < v)
+                              {
+                                  position++;
+                              }
+                              int64_t index = prefix[position] + table.getCoefficient(v, position + 1) + suffix[position];
+                              return visit(Entry(value, index), v, position);
+                          });
+    }
+
+    // idea from: Bauer, Ripser (2021), apparent pairs
+    template <class F>
+    static int64_t getApparentDeath(const F &source, const BinomialTable &table,
+                                    const vector<int> &vertices, double birth,
+                                    vector<int64_t> &prefix, vector<int64_t> &suffix)
+    {
+        int64_t death = -1;
+        getCofaces(source, table, vertices, birth, prefix, suffix, [&](const Entry &coface, int vertex, int position)
+                   {
+                       if (coface.first != birth)
+                       {
+                           return true;
+                       }
+
+                       // removing a smaller vertex gives a larger face index
+                       for (int i = 0; i < position; i++)
+                       {
+                           if (getFaceValue(source, vertices, vertex, i) == birth)
+                           {
+                               return false;
+                           }
+                       }
+                       death = coface.second;
+                       return false;
+                   });
+        return death;
+    }
+
+    template <class F>
+    static double getFaceValue(const F &source, const vector<int> &vertices, int vertex, int removed)
+    {
+        double value = -numeric_limits<double>::infinity();
+        int count = vertices.size();
+        for (int i = 0; i < count; i++)
+        {
+            if (i == removed)
+            {
+                continue;
+            }
+
+            value = max(value, source.getEdge(vertex, vertices[i]));
+            for (int j = 0; j < i; j++)
+            {
+                if (j != removed)
+                {
+                    value = max(value, source.getEdge(vertices[i], vertices[j]));
+                }
+            }
+        }
+        return value;
+    }
+
+    template <class F>
+    static void getNext(const F &source, const BinomialTable &table, const vector<Entry> &columns, int dim,
+                        const unordered_map<int64_t, int> &cleared, vector<Entry> &next,
+                        vector<Entry> &apparent, unordered_map<int64_t, int> &apparentOwner)
+    {
+        vector<int64_t> prefix, suffix;
+        for (const Entry &entry : columns)
+        {
+            auto vertices = table.decode(entry.second, dim);
+            auto extended = vertices;
+            extended.push_back(0);
+            auto visit = [&](int v, double value)
+            {
+                // appending the largest vertex leaves all other terms in place
+                Entry coface(value, entry.second + table.getCoefficient(v, dim + 2));
+                if (cleared.contains(coface.second))
+                {
+                    next.push_back(coface);
+                    return true;
+                }
+
+                extended.back() = v;
+                int64_t death = getApparentDeath(source, table, extended, value, prefix, suffix);
+                if (death == -1)
+                {
+                    next.push_back(coface);
+                }
+                else
+                {
+                    if (apparent.size() == static_cast<size_t>(numeric_limits<int>::max()))
+                    {
+                        throw length_error("too many apparent pairs in one dimension");
+                    }
+                    // negative owners point to single-simplex records
+                    apparentOwner.emplace(death, -1 - static_cast<int>(apparent.size()));
+                    apparent.push_back(coface);
+                }
+                return true;
+            };
+            source.getCofaces(vertices, entry.first, true, visit);
+        }
+    }
+
+    // leave the first odd entry on the heap so the next addition can cancel it
+    template <class Column>
+    static Entry getPivot(Column &column)
+    {
+        while (!column.empty())
+        {
+            Entry entry = column.top();
+            column.pop();
+            bool odd = true;
+            while (!column.empty() && column.top() == entry)
+            {
+                column.pop();
+                odd = !odd;
+            }
+
+            if (odd)
+            {
+                column.push(entry);
+                return entry;
+            }
+        }
+
+        return {0.0, -1};
+    }
+
+    // idea from: Cufar and Virk (2023), involuted persistent homology
+    template <class F>
+    static void getCycles(const F &source, const BinomialTable &table,
+                          const unordered_map<int64_t, int> &deaths, const vector<H0Merge> &merges,
+                          const vector<Interval> &intervals, vector<Cycle> &cycles, int shortRings)
+    {
+        // the cohomology pivot map also includes the zero-length pairs
+        vector<Entry> triangles;
+        triangles.reserve(deaths.size());
+        for (const auto &death : deaths)
+        {
+            auto v = table.decode(death.first, 2);
+            double value = max({source.getEdge(v[0], v[1]), source.getEdge(v[0], v[2]),
+                                source.getEdge(v[1], v[2])});
+            triangles.emplace_back(value, death.first);
+        }
+        sort(triangles.begin(), triangles.end());
+
+        unordered_map<int64_t, size_t> pivotOwner;
+        vector<int64_t> records;
+        vector<size_t> offsets{0};
+        for (const Entry &triangle : triangles)
+        {
+            auto v = table.decode(triangle.second, 2);
+            priority_queue<Entry> column;
+            for (int i = 1; i < 3; i++)
+            {
+                for (int j = 0; j < i; j++)
+                {
+                    column.emplace(source.getEdge(v[j], v[i]), v[j] + table.getCoefficient(v[i], 2));
+                }
+            }
+
+            Entry pivot = getPivot(column);
+            auto owner = pivotOwner.find(pivot.second);
+            while (owner != pivotOwner.end())
+            {
+                size_t row = owner->second;
+                for (size_t k = offsets[row]; k < offsets[row + 1]; k++)
+                {
+                    auto edge = table.decode(records[k], 1);
+                    column.emplace(source.getEdge(edge[0], edge[1]), records[k]);
+                }
+                pivot = getPivot(column);
+                owner = pivotOwner.find(pivot.second);
+            }
+
+            assert(pivot.second != -1);
+            pivotOwner.emplace(pivot.second, offsets.size() - 1);
+            while (pivot.second != -1)
+            {
+                records.push_back(pivot.second);
+                column.pop();
+                pivot = getPivot(column);
+            }
+            offsets.push_back(records.size());
+        }
+
+        int forestRings = 0;
+        vector<int> searchParent, queue;
+        if (shortRings > 0)
+        {
+            // h1 bars were appended from latest to earliest birth
+            forestRings = count_if(intervals.begin(), intervals.end(), [](const Interval &bar)
+                                  {
+                                      return bar.dimension == 1 && bar.death_index == -1;
+                                  }) - shortRings;
+            searchParent.assign(source.size(), -1);
+            queue.reserve(source.size());
+        }
+
+        vector<int> parent, depth;
+        for (const Interval &bar : intervals)
+        {
+            if (bar.dimension != 1)
+            {
+                continue;
+            }
+
+            Cycle &cycle = cycles.emplace_back(bar);
+            if (bar.death_index == -1)
+            {
+                if (shortRings > 0 && forestRings <= 0)
+                {
+                    getOpenCycle(source, table, bar, cycle, searchParent, queue);
+                    continue;
+                }
+                forestRings--;
+                if (parent.empty())
+                {
+                    rootForest(source.size(), merges, parent, depth);
+                }
+                auto edge = table.decode(bar.birth_index, 1);
+                int u = edge[0], v = edge[1];
+                cycle.edges.push_back({u, v});
+
+                // the endpoints were already joined at birth, and the final tree path is unique
+                while (u != v)
+                {
+                    if (depth[u] < depth[v])
+                    {
+                        swap(u, v);
+                    }
+                    int next = parent[u];
+                    cycle.edges.push_back({min(u, next), max(u, next)});
+                    u = next;
+                }
+                continue;
+            }
+
+            size_t row = pivotOwner.at(bar.birth_index);
+            assert(triangles[row].second == bar.death_index && records[offsets[row]] == bar.birth_index);
+            cycle.death_vertices = table.decode(bar.death_index, 2);
+            for (size_t k = offsets[row]; k < offsets[row + 1]; k++)
+            {
+                auto edge = table.decode(records[k], 1);
+                cycle.edges.push_back({edge[0], edge[1]});
+            }
+        }
+    }
+
+    template <class F>
+    static void getOpenCycle(const F &source, const BinomialTable &table, const Interval &bar,
+                             Cycle &cycle, vector<int> &parent, vector<int> &queue)
+    {
+        auto edge = table.decode(bar.birth_index, 1);
+        int u = edge[0], v = edge[1];
+        cycle.edges.push_back({u, v});
+
+        // earlier edges close the ring while leaving the birth edge last in the filtration
+        parent[u] = u;
+        queue.push_back(u);
+        for (int i = 0; parent[v] == -1; i++)
+        {
+            int current = queue[i];
+            source.visitNeighbours(current, [&](int next, double value)
+                                   {
+                                       if (parent[next] != -1 || value > bar.birth)
+                                       {
+                                           return true;
+                                       }
+                                       if (value == bar.birth &&
+                                           min(current, next) + table.getCoefficient(max(current, next), 2) >= bar.birth_index)
+                                       {
+                                           return true;
+                                       }
+
+                                       parent[next] = current;
+                                       queue.push_back(next);
+                                       return next != v;
+                                   });
+        }
+
+        while (v != u)
+        {
+            int next = parent[v];
+            cycle.edges.push_back({min(v, next), max(v, next)});
+            v = next;
+        }
+        for (int vertex : queue)
+        {
+            parent[vertex] = -1;
+        }
+        queue.clear();
+    }
+
+    static void rootForest(int n, const vector<H0Merge> &merges, vector<int> &parent, vector<int> &depth)
+    {
+        vector<vector<int>> neighbours(n);
+        for (const H0Merge &merge : merges)
+        {
+            neighbours[merge.edge.u].push_back(merge.edge.v);
+            neighbours[merge.edge.v].push_back(merge.edge.u);
+        }
+
+        parent.assign(n, -1);
+        depth.resize(n);
+        vector<int> queue;
+        for (int root = 0; root < n; root++)
+        {
+            if (parent[root] != -1)
+            {
+                continue;
+            }
+
+            parent[root] = root;
+            queue.assign(1, root);
+            for (int i = 0; i < static_cast<int>(queue.size()); i++)
+            {
+                int u = queue[i];
+                for (int v : neighbours[u])
+                {
+                    if (v != parent[u])
+                    {
+                        parent[v] = u;
+                        depth[v] = depth[u] + 1;
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+
+    static void saveRecord(vector<int> &record, vector<int> &records)
+    {
+        // two copies of the same simplex add to zero
+        sort(record.begin(), record.end());
+        auto first = record.begin();
+        while (first != record.end())
+        {
+            auto end = upper_bound(first, record.end(), *first);
+            if ((end - first) % 2 != 0)
+            {
+                records.push_back(*first);
+            }
+            first = end;
+        }
+    }
+
+    // idea from: de Silva, Morozov and Vejdemo-Johansson (2011), dualities in persistent (co)homology
+    // idea from: Bauer (2021), implicit coboundary reduction
+    template <class F>
+    static unordered_map<int64_t, int> reduceDimension(const F &source, const BinomialTable &table,
+                                                       const vector<Entry> &columns, int dim,
+                                                       const unordered_map<int64_t, int> &cleared,
+                                                       const vector<Entry> &apparent, vector<Interval> &intervals,
+                                                       unordered_map<int64_t, int> pivotOwner)
+    {
+        if (columns.size() > static_cast<size_t>(numeric_limits<int>::max()))
+        {
+            throw length_error("too many columns in one dimension");
+        }
+
+        vector<int> records;
+        vector<size_t> offsets{0};
+        vector<int> record;
+        vector<Entry> scanned;
+        vector<int64_t> prefix, suffix;
+
+        for (int i = static_cast<int>(columns.size()) - 1; i >= 0; i--)
+        {
+            const Entry &birth = columns[i];
+            if (cleared.contains(birth.second))
+            {
+                continue;
+            }
+
+            auto vertices = table.decode(birth.second, dim);
+            Entry earliest(numeric_limits<double>::infinity(), -1);
+            if constexpr (is_same_v<F, SparseGraph>)
+            {
+                scanned.clear();
+            }
+
+            // idea from: Bauer, Ripser (2021), emergent pairs
+            getCofaces(source, table, vertices, birth.first, prefix, suffix, [&](const Entry &coface, int, int)
+                       {
+                           if (earliest.second == -1 || coface < earliest)
+                           {
+                               earliest = coface;
+                           }
+                           if constexpr (is_same_v<F, SparseGraph>)
+                           {
+                               // reuse the intersection when this column needs a heap
+                               scanned.push_back(coface);
+                               return true;
+                           }
+
+                           // coface indices grow with the added vertex
+                           return coface.first != birth.first;
+                       });
+            if (earliest.second != -1 && earliest.first == birth.first &&
+                pivotOwner.emplace(earliest.second, offsets.size() - 1).second)
+            {
+                records.push_back(i);
+                offsets.push_back(records.size());
+                continue;
+            }
+
+            Heap column;
+            auto add = [&](const vector<int> &face, double value)
+            {
+                getCofaces(source, table, face, value, prefix, suffix, [&](const Entry &coface, int, int)
+                           {
+                               column.push(coface);
+                               return true;
+                           });
+            };
+
+            record.assign(1, i);
+            if constexpr (is_same_v<F, SparseGraph>)
+            {
+                for (const Entry &coface : scanned)
+                {
+                    column.push(coface);
+                }
+            }
+            else
+            {
+                add(vertices, birth.first);
+            }
+            while (true)
+            {
+                auto [value, pivot] = getPivot(column);
+                if (pivot == -1)
+                {
+                    intervals.emplace_back(dim, birth.first, numeric_limits<double>::infinity(),
+                                           -1, -1, birth.second, -1);
+                    break;
+                }
+
+                int nextOwner = offsets.size() - 1;
+                auto [owner, inserted] = pivotOwner.emplace(pivot, nextOwner);
+                if (inserted)
+                {
+                    if (value > birth.first)
+                    {
+                        intervals.emplace_back(dim, birth.first, value, -1, -1, birth.second, pivot);
+                    }
+
+                    saveRecord(record, records);
+                    offsets.push_back(records.size());
+                    break;
+                }
+
+                int j = owner->second;
+                if (j < 0)
+                {
+                    const Entry &entry = apparent[-1 - j];
+                    add(table.decode(entry.second, dim), entry.first);
+                    record.push_back(j);
+                    continue;
+                }
+
+                for (size_t k = offsets[j]; k < offsets[j + 1]; k++)
+                {
+                    int simplex = records[k];
+                    const Entry &entry = simplex < 0 ? apparent[-1 - simplex] : columns[simplex];
+                    add(table.decode(entry.second, dim), entry.first);
+                    record.push_back(records[k]);
+                }
+            }
+        }
+
+        return pivotOwner;
+    }
+};
+
+#ifndef HOMOLOGY_NO_MAIN
+
+struct CommandLine
+{
+    Options options;
+    string format = "points";
+    bool boundary = false;
+    optional<string> weights_file;
+};
+
+static CommandLine parseOptions(int argc, char **argv)
+{
+    if (argc < 2)
+    {
+        throw invalid_argument("missing input file");
+    }
+
+    CommandLine command;
+    Options &options = command.options;
+    for (int i = 2; i < argc; i++)
+    {
+        string arg = argv[i];
+        if (arg == "--cycles")
+        {
+            options.want_cycles = true;
+            continue;
+        }
+
+        if (++i == argc)
+        {
+            throw invalid_argument("missing option value");
+        }
+
+        string value = argv[i];
+        size_t end = 0;
+
+        if (arg == "--format" && (value == "points" || value == "distance" || value == "edges"))
+        {
+            command.format = value;
+        }
+        else if (arg == "--engine" && (value == "cohomology" || value == "boundary"))
+        {
+            command.boundary = value == "boundary";
+        }
+        else if (arg == "--weights")
+        {
+            command.weights_file = value;
+        }
+        else if (arg == "--maxdim")
+        {
+            options.max_dim = stoi(value, &end);
+            if (end != value.size() || options.max_dim < 0 || options.max_dim == numeric_limits<int>::max())
+            {
+                throw invalid_argument("invalid maxdim");
+            }
+        }
+        else if (arg == "--short-rings")
+        {
+            options.short_rings = stoi(value, &end);
+            if (end != value.size() || options.short_rings < 0)
+            {
+                throw invalid_argument("invalid short-rings");
+            }
+        }
+        else if (arg == "--threshold")
+        {
+            double threshold = stod(value, &end);
+            if (end != value.size() || isnan(threshold) || threshold < 0)
+            {
+                throw invalid_argument("invalid threshold");
+            }
+            options.threshold = threshold;
+        }
+        else
+        {
+            throw invalid_argument("invalid option");
+        }
+    }
+    if (command.weights_file && command.format == "edges")
+    {
+        throw invalid_argument("--weights requires points or distance format");
+    }
+    return command;
+}
+
+static ofstream openOutput(const char *name, ios::openmode mode = ios::out)
+{
+    ofstream file;
+    file.exceptions(ios::failbit | ios::badbit);
+    file.open(name, mode);
+    return file;
+}
+
+static void printTimings(initializer_list<pair<const char *, double>> stages, ios::openmode mode = ios::out)
+{
+    auto file = openOutput("timings", mode);
+    for (ostream *out : {&cout, static_cast<ostream *>(&file)})
+    {
+        for (auto [stage, time] : stages)
+        {
+            *out << stage << " took " << time << " ms\n";
+        }
+    }
+    file.close();
+}
+
+static void printResults(const vector<Interval> &intervals, const vector<Cycle> &cycles,
+                         const Options &options, double threshold)
+{
+    auto all = openOutput("all_intervals");
+    Persistence::printIntervals(intervals, all);
+    all.close();
+    auto useful = openOutput("useful_intervals");
+    Persistence::printIntervals(intervals, useful, true);
+    useful.close();
+    auto betti = openOutput("betti_numbers");
+    Persistence::printBettiNumbers(intervals, options.max_dim, threshold, betti);
+    betti.close();
+    if (options.want_cycles)
+    {
+        auto file = openOutput("cycles");
+        Persistence::printCycles(cycles, file);
+        file.close();
+    }
+}
+
+int main(int argc, char **argv)
+{
+    try
+    {
+        auto [options, format, boundary, weightsFile] = parseOptions(argc, argv);
+        double threshold;
+        double loadTime = 0.0;
+        double filtrationTime = 0.0;
+        double boundaryTime = 0.0;
+        SparseTimings timings;
+        vector<Cycle> cycles;
+        vector<Interval> intervals;
+        vector<Simplex> filtration;
+        BinomialTable table;
+
+        auto loading = Clock::now();
+        ifstream input(argv[1]);
+        if (!input)
+        {
+            throw runtime_error("file could not be opened");
+        }
+        input.exceptions(ios::badbit);
+        Clock::time_point start;
+
+        if (format == "edges")
+        {
+            int numberOfVertices;
+            auto edges = Input::loadEdges(input, numberOfVertices);
+            start = Clock::now();
+            if (boundary)
+            {
+                filtration = vietorisRips::filter(numberOfVertices, std::move(edges), options, threshold, &table);
+            }
+            else
+            {
+                loadTime = Milliseconds(start - loading).count();
+                intervals = Coboundary::reduction(numberOfVertices, std::move(edges), options, threshold,
+                                                  filtrationTime, &timings, &cycles);
+            }
+        }
+        else
+        {
+            double distanceTime = 0.0;
+            auto distances = [&]()
+            {
+                if (format == "distance")
+                {
+                    auto matrix = DistanceMatrix::loadFromFile(input);
+                    start = Clock::now();
+                    return matrix;
+                }
+
+                auto points = Input::loadFromFile(input);
+                start = Clock::now();
+                auto matrix = DistanceMatrix::fromPoints(points);
+                distanceTime = Milliseconds(Clock::now() - start).count();
+                return matrix;
+            }();
+
+            if (weightsFile)
+            {
+                ifstream file(*weightsFile);
+                if (!file)
+                {
+                    throw runtime_error("weights file could not be opened");
+                }
+                file.exceptions(ios::badbit);
+                auto weights = Input::loadWeights(file);
+                auto weighting = Clock::now();
+                distances.applyWeights(weights);
+                distanceTime += Milliseconds(Clock::now() - weighting).count();
+            }
+
+            if (boundary)
+            {
+                filtration = vietorisRips::filter(distances, options, threshold, &table);
+            }
+            else
+            {
+                intervals = Coboundary::reduction(distances, options, threshold, filtrationTime, &cycles);
+                filtrationTime += distanceTime;
+            }
+        }
+
+        if (boundary)
+        {
+            auto filtered = Clock::now();
+            auto B = BoundaryMatrix::getBoundaryMatrix(filtration, options.want_cycles, &table);
+            auto built = Clock::now();
+            intervals = Persistence::reduction(B, filtration, options, cycles);
+            filtrationTime = Milliseconds(filtered - start).count();
+            boundaryTime = Milliseconds(built - filtered).count();
+        }
+
+        double totalTime = Milliseconds(Clock::now() - start).count();
+        printTimings({{"Filtration", filtrationTime}, {"Boundary", boundaryTime},
+                      {"Reduction", totalTime - filtrationTime - boundaryTime}});
+        filtration = vector<Simplex>();
+        table = BinomialTable();
+
+        auto writing = Clock::now();
+        printResults(intervals, cycles, options, threshold);
+        if (!boundary && format == "edges")
+        {
+            double writeTime = Milliseconds(Clock::now() - writing).count();
+            printTimings({{"Load", loadTime}, {"H0", timings.h0}, {"Neighbours", timings.neighbours},
+                          {"Dim 1", timings.dim_one}, {"Writing", writeTime}}, ios::app);
+        }
+    }
+    catch (const exception &error)
+    {
+        cout << error.what() << '\n';
+        cout << "Usage: ph_cli <input> [--format points|distance|edges] [--weights FILE] [--maxdim N] [--threshold T] [--engine cohomology|boundary] [--cycles] [--short-rings K]\n";
+        return 1;
+    }
+
+    return 0;
+}
+
+#endif
