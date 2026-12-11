@@ -44,19 +44,6 @@ public:
     {
         this->coords = coords;
     }
-
-    static double calcDistance(const Point &p1, const Point &p2)
-    {
-        double distance = 0.0;
-
-        for (int i = 0; i < static_cast<int>(p1.coords.size()); i++)
-        {
-            double diff = p2.coords[i] - p1.coords[i];
-            distance += diff * diff;
-        }
-
-        return sqrt(distance);
-    }
 };
 
 class Simplex
@@ -495,6 +482,108 @@ private:
     }
 };
 
+// the distances of a point cloud, computed a row at a time when asked, so that building the edges needs no
+// matrix; weights always go through the matrix
+class PointDistances
+{
+public:
+    vector<double> births;
+
+    explicit PointDistances(const vector<Point> &points)
+    {
+        number_of_vertices = points.size();
+        dimension = points.empty() ? 0 : points.front().coords.size();
+        // one array per coordinate, so a row is a few loops over contiguous values that vectorise
+        coords.resize(static_cast<size_t>(number_of_vertices) * dimension);
+        for (int i = 0; i < number_of_vertices; i++)
+        {
+            if (points[i].coords.size() != dimension)
+            {
+                throw invalid_argument("dimension mismatch");
+            }
+            for (size_t k = 0; k < dimension; k++)
+            {
+                coords[k * number_of_vertices + i] = points[i].coords[k];
+            }
+        }
+    }
+
+    int size() const
+    {
+        return number_of_vertices;
+    }
+
+    double get(int i, int) const
+    {
+        return births.empty() ? 0.0 : births[i];
+    }
+
+    // the distances from i to every j < i; the matrix is built from these rows too, so every path sees the same
+    // bits whatever floating-point contraction the compiler chose
+    const double *getRow(int i, vector<double> &row) const
+    {
+        getSquaredRow(i, row);
+        for (int j = 0; j < i; j++)
+        {
+            row[j] = sqrt(row[j]);
+        }
+        return row.data();
+    }
+
+    // the enclosing radius from squared distances: a correctly rounded square root never decreases, so the
+    // root of the smallest row maximum equals the smallest row maximum of the roots, and n square roots
+    // replace n^2 / 2
+    double getRadius() const
+    {
+        if (number_of_vertices == 0)
+        {
+            return 0.0;
+        }
+        vector<double> largest(number_of_vertices, 0.0);
+        vector<double> row;
+        for (int i = 0; i < number_of_vertices; i++)
+        {
+            getSquaredRow(i, row);
+            for (int j = 0; j < i; j++)
+            {
+                if (!isfinite(row[j]))
+                {
+                    throw invalid_argument("invalid distance");
+                }
+                largest[i] = max(largest[i], row[j]);
+                largest[j] = max(largest[j], row[j]);
+            }
+        }
+        return sqrt(*min_element(largest.begin(), largest.end()));
+    }
+
+private:
+    int number_of_vertices;
+    size_t dimension;
+    vector<double> coords;
+
+    void getSquaredRow(int i, vector<double> &row) const
+    {
+        row.assign(i, 0.0);
+        for (size_t k = 0; k < dimension; k++)
+        {
+            const double *values = &coords[k * number_of_vertices];
+            double own = values[i];
+            for (int j = 0; j < i; j++)
+            {
+                double diff = values[j] - own;
+                // fused or not by the code rather than by the compiler, which may choose differently in each
+                // inlined copy: the count and fill passes over the edges must see the same bits
+#if defined(__FP_FAST_FMA)
+                row[j] = fma(diff, diff, row[j]);
+#else
+                row[j] += diff * diff;
+#endif
+            }
+        }
+    }
+};
+
 class DistanceMatrix
 {
 public:
@@ -516,22 +605,18 @@ public:
 
     static DistanceMatrix fromPoints(const vector<Point> &points)
     {
-        int n = points.size();
-        DistanceMatrix distanceMatrix(n);
+        return fromRows(PointDistances(points));
+    }
 
-        for (int i = 0; i < n; i++)
+    static DistanceMatrix fromRows(const PointDistances &source)
+    {
+        DistanceMatrix distanceMatrix(source.size());
+        vector<double> buffer;
+        for (int i = 0; i < source.size(); i++)
         {
-            if (points[i].coords.size() != points.front().coords.size())
-            {
-                throw invalid_argument("dimension mismatch");
-            }
-
-            for (int j = 0; j < i; j++)
-            {
-                distanceMatrix.set(i, j, Point::calcDistance(points[i], points[j]));
-            }
+            const double *row = source.getRow(i, buffer);
+            copy(row, row + i, distanceMatrix.distances.begin() + rowStart(i));
         }
-
         return distanceMatrix;
     }
 
@@ -667,6 +752,12 @@ public:
         distances[rowStart(i) + j] = distance;
     }
 
+    // the distances from i to every j < i, which the packed layout already stores in a row
+    const double *getRow(int i, vector<double> &) const
+    {
+        return distances.data() + rowStart(i);
+    }
+
 private:
     friend class Persistence;
 
@@ -707,17 +798,20 @@ public:
         return filter(packed, options, threshold, table);
     }
 
-    static double getThreshold(const DistanceMatrix &distanceMatrix, const Options &options)
+    template <class Distances>
+    static double getThreshold(const Distances &distanceMatrix, const Options &options)
     {
         int n = distanceMatrix.size();
         vector<double> maxDistance(n, 0.0);
+        vector<double> buffer;
 
         for (int i = 0; i < n; i++)
         {
             maxDistance[i] = distanceMatrix.get(i, i);
+            const double *row = distanceMatrix.getRow(i, buffer);
             for (int j = 0; j < i; j++)
             {
-                double distance = distanceMatrix.get(i, j);
+                double distance = row[j];
                 if (!isfinite(distance) || distance < 0)
                 {
                     throw invalid_argument("invalid distance");
@@ -1219,17 +1313,20 @@ public:
         return mergeEdges(numberOfVertices, std::move(sorted));
     }
 
-    static H0Result getH0(const DistanceMatrix &distanceMatrix, double threshold)
+    template <class Distances>
+    static H0Result getH0(const Distances &distanceMatrix, double threshold)
     {
         int n = distanceMatrix.size();
         // count first, so the list is allocated once at its final size rather than doubled
         size_t count = 0;
         double largest = 0.0;
+        vector<double> buffer;
         for (int i = 0; i < n; i++)
         {
+            const double *row = distanceMatrix.getRow(i, buffer);
             for (int j = 0; j < i; j++)
             {
-                double distance = distanceMatrix.get(i, j);
+                double distance = row[j];
                 if (!isfinite(distance) || distance < 0)
                 {
                     throw invalid_argument("invalid distance");
@@ -1255,9 +1352,10 @@ public:
         vector<size_t> cursor(buckets, 0);
         for (int i = 0; i < n; i++)
         {
+            const double *row = distanceMatrix.getRow(i, buffer);
             for (int j = 0; j < i; j++)
             {
-                double distance = distanceMatrix.get(i, j);
+                double distance = row[j];
                 if (distance <= threshold)
                 {
                     cursor[getBucket(distance)]++;
@@ -1275,9 +1373,10 @@ public:
         vector<pair<double, int64_t>> edges(count);
         for (int i = 0; i < n; i++)
         {
+            const double *row = distanceMatrix.getRow(i, buffer);
             for (int j = 0; j < i; j++)
             {
-                double distance = distanceMatrix.get(i, j);
+                double distance = row[j];
                 if (distance <= threshold)
                 {
                     edges[cursor[getBucket(distance)]++] = {distance, Edge::getIndex(j, i)};
@@ -1976,262 +2075,7 @@ private:
     vector<int> free_slots;
 };
 
-// idea from: Kapulkin and Kershaw, RedZeD (2026), sections 2 and 3, active enumeration
-// h1 by homology in filtration order: a triangle is formed only if one of its edges is still an active
-// birth, so almost none of the triangles that would be births in dimension two are ever generated
-// idea from: Bauer, Matuszewski, Vejdemo-Johansson (2024): with the edges that come
-// strictly before the new one as a graph, a triangle has the new edge as its youngest edge exactly when
-// both other edges are in it, so no distances are read at all
-class ActiveH1
-{
-public:
-    ActiveH1(int n, const vector<pair<double, int64_t>> &births, const vector<H0Merge> &merges)
-        : births(births), merges(merges), R(births.size()), inverse(births.size())
-    {
-        this->n = n;
-        words = (n + 63) / 64;
-        before.assign(static_cast<size_t>(n) * words, 0);
-        by_vertex.resize(n);
-        registered.assign(births.size(), 0);
-        seen.assign(n, 0);
-        seeds.resize(n);
-    }
-
-    void run(vector<Interval> &intervals)
-    {
-        for (int x = 0; x < static_cast<int>(births.size()); x++)
-        {
-            auto [value, index] = births[x];
-            Edge edge = Edge::fromIndex(index, value);
-            addTreeEdges(births[x]);
-            enumerate(x, edge.u, edge.v, value, intervals);
-            connect(edge.u, edge.v);
-        }
-
-        // what is still referenced by some set is alive
-        inverse.forEachKey([&](int y)
-                           {
-                               intervals.emplace_back(1, births[y].first, numeric_limits<double>::infinity(),
-                                                      -1, -1, births[y].second, -1);
-                           });
-    }
-
-private:
-    const vector<pair<double, int64_t>> &births;
-    const vector<H0Merge> &merges;
-    int n;
-    int words;
-    // adjacency of every edge before the current one in (value, index) order, one bit per pair
-    vector<uint64_t> before;
-    size_t next_merge = 0;
-    RankSets R;
-    RankSets inverse;
-    // active births by endpoint: (rank, other endpoint)
-    vector<vector<pair<int, int>>> by_vertex;
-    vector<char> registered;
-    vector<char> seen;
-    vector<int> seen_vertices;
-    vector<vector<int>> seeds;
-    vector<int> bar, buffer, touched;
-
-    bool isBefore(int a, int b) const
-    {
-        return (before[static_cast<size_t>(a) * words + (b >> 6)] >> (b & 63)) & 1;
-    }
-
-    void connect(int a, int b)
-    {
-        before[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
-        before[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
-    }
-
-    // tree edges never start a cycle, but they are sides of triangles
-    void addTreeEdges(const pair<double, int64_t> &edge)
-    {
-        while (next_merge < merges.size() &&
-               pair(merges[next_merge].edge.value, merges[next_merge].edge.index) < edge)
-        {
-            connect(merges[next_merge].edge.u, merges[next_merge].edge.v);
-            next_merge++;
-        }
-    }
-
-    static int64_t getTriangle(int u, int v, int w)
-    {
-        int a = min({u, v, w}), c = max({u, v, w});
-        int b = u + v + w - a - c;
-        return static_cast<int64_t>(c) * (c - 1) * (c - 2) / 6 + static_cast<int64_t>(b) * (b - 1) / 2 + a;
-    }
-
-    void enumerate(int x, int u, int v, double value, vector<Interval> &intervals)
-    {
-        for (int w : seen_vertices)
-        {
-            seen[w] = 0;
-            seeds[w].clear();
-        }
-        seen_vertices.clear();
-
-        // step 1: triangles with another active edge
-        for (int a : {u, v})
-        {
-            int b = a == u ? v : u;
-            // (a, w) is an earlier active edge, so x is youngest exactly when (b, w) is earlier too
-            for (auto [rank, w] : by_vertex[a])
-            {
-                if (isBefore(b, w))
-                {
-                    if (!seen[w])
-                    {
-                        seen[w] = 1;
-                        seen_vertices.push_back(w);
-                    }
-                    seeds[w].push_back(rank);
-                }
-            }
-        }
-
-        // a new birth starts as R[x] = {x}; most die at once in step 2, so the sets are only
-        // stored once a triangle has to update them
-        bool fresh = true;
-        auto store = [&]()
-        {
-            if (fresh)
-            {
-                R.assign(x, {x});
-                inverse.assign(x, {x});
-                fresh = false;
-            }
-        };
-
-        for (int w : seen_vertices)
-        {
-            store();
-            bar.clear();
-            if (R.contains(x))
-            {
-                bar = R.at(x);
-            }
-            for (int rank : seeds[w])
-            {
-                // a seed that became inactive meanwhile has r = 0
-                if (R.contains(rank))
-                {
-                    RankSets::toggle(bar, R.at(rank), buffer);
-                }
-            }
-            if (!bar.empty())
-            {
-                resolve(value, getTriangle(u, v, w), intervals);
-            }
-        }
-
-        // step 2: if x is still active, one more triangle with x as youngest edge kills it
-        if (fresh || R.contains(x))
-        {
-            int w = findLeftover(u, v);
-            if (w != -1)
-            {
-                if (fresh)
-                {
-                    // x is still the singleton {x}, so it simply dies at its own value
-                    return;
-                }
-                bar = R.at(x);
-                resolve(value, getTriangle(u, v, w), intervals);
-            }
-        }
-
-        store();
-        if (R.contains(x))
-        {
-            registered[x] = 1;
-            by_vertex[u].emplace_back(x, v);
-            by_vertex[v].emplace_back(x, u);
-        }
-    }
-
-    // any vertex joined to both ends by earlier edges closes a triangle with x as youngest edge
-    int findLeftover(int u, int v) const
-    {
-        const uint64_t *rowU = &before[static_cast<size_t>(u) * words];
-        const uint64_t *rowV = &before[static_cast<size_t>(v) * words];
-        for (int k = 0; k < words; k++)
-        {
-            uint64_t common = rowU[k] & rowV[k];
-            while (common)
-            {
-                int w = k * 64 + countr_zero(common);
-                common &= common - 1;
-                if (!seen[w])
-                {
-                    return w;
-                }
-            }
-        }
-        return -1;
-    }
-
-    // the triangle kills the youngest class in bar; every set holding it absorbs bar
-    void resolve(double value, int64_t triangle, vector<Interval> &intervals)
-    {
-        int j = bar.back();
-        touched = inverse.at(j);
-        for (int z : touched)
-        {
-            vector<int> &set = R.at(z);
-            RankSets::toggle(set, bar, buffer);
-            if (set.empty())
-            {
-                R.erase(z);
-                unregister(z);
-            }
-        }
-        for (int y : bar)
-        {
-            if (y != j)
-            {
-                vector<int> &set = inverse.at(y);
-                RankSets::toggle(set, touched, buffer);
-                if (set.empty())
-                {
-                    inverse.erase(y);
-                }
-            }
-        }
-        inverse.erase(j);
-
-        if (births[j].first != value)
-        {
-            intervals.emplace_back(1, births[j].first, value, -1, -1, births[j].second, triangle);
-        }
-    }
-
-    void unregister(int rank)
-    {
-        if (!registered[rank])
-        {
-            return;
-        }
-        registered[rank] = 0;
-        Edge edge = Edge::fromIndex(births[rank].second, births[rank].first);
-        for (int a : {edge.u, edge.v})
-        {
-            auto &list = by_vertex[a];
-            for (size_t k = 0; k < list.size(); k++)
-            {
-                if (list[k].first == rank)
-                {
-                    list[k] = list.back();
-                    list.pop_back();
-                    break;
-                }
-            }
-        }
-    }
-};
-
-// sorted sets keyed by sparse 64-bit keys, for R and its inverse in ActiveH2
+// sorted sets keyed by sparse 64-bit keys, for R in the homology passes
 class KeySets
 {
 public:
@@ -2425,6 +2269,263 @@ private:
     vector<size_t> free_slots;
 };
 
+
+// idea from: Kapulkin and Kershaw, RedZeD (2026), sections 2 and 3, active enumeration
+// h1 by homology in filtration order: a triangle is formed only if one of its edges is still an active
+// birth, so almost none of the triangles that would be births in dimension two are ever generated
+// idea from: Bauer, Matuszewski, Vejdemo-Johansson (2024): with the edges that come
+// strictly before the new one as a graph, a triangle has the new edge as its youngest edge exactly when
+// both other edges are in it, so no distances are read at all
+class ActiveH1
+{
+public:
+    ActiveH1(int n, const vector<pair<double, int64_t>> &births, const vector<H0Merge> &merges)
+        : births(births), merges(merges)
+    {
+        this->n = n;
+        words = (n + 63) / 64;
+        before.assign(static_cast<size_t>(n) * words, 0);
+        by_vertex.resize(n);
+        seen.assign(n, 0);
+        seeds.resize(n);
+    }
+
+    void run(vector<Interval> &intervals)
+    {
+        for (int x = 0; x < static_cast<int>(births.size()); x++)
+        {
+            auto [value, index] = births[x];
+            Edge edge = Edge::fromIndex(index, value);
+            addTreeEdges(births[x]);
+            enumerate(x, edge.u, edge.v, value, intervals);
+            connect(edge.u, edge.v);
+        }
+
+        // what is still referenced by some set is alive
+        inverse.forEachKey([&](int64_t y)
+                           {
+                               intervals.emplace_back(1, births[y].first, numeric_limits<double>::infinity(),
+                                                      -1, -1, births[y].second, -1);
+                           });
+    }
+
+private:
+    const vector<pair<double, int64_t>> &births;
+    const vector<H0Merge> &merges;
+    int n;
+    int words;
+    // adjacency of every edge before the current one in (value, index) order, one bit per pair
+    vector<uint64_t> before;
+    size_t next_merge = 0;
+    // only live sets are stored: a dense slot per birth would cost more than the edges themselves
+    KeySets R;
+    InverseSets inverse;
+    // active births by endpoint: (rank, other endpoint)
+    vector<vector<pair<int, int>>> by_vertex;
+    vector<char> seen;
+    vector<int> seen_vertices;
+    vector<vector<int>> seeds;
+    vector<int64_t> bar, buffer, touched;
+    // the edge being enumerated, which is not registered yet
+    int64_t current = -1;
+
+    bool isBefore(int a, int b) const
+    {
+        return (before[static_cast<size_t>(a) * words + (b >> 6)] >> (b & 63)) & 1;
+    }
+
+    void connect(int a, int b)
+    {
+        before[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
+        before[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
+    }
+
+    // tree edges never start a cycle, but they are sides of triangles
+    void addTreeEdges(const pair<double, int64_t> &edge)
+    {
+        while (next_merge < merges.size() &&
+               pair(merges[next_merge].edge.value, merges[next_merge].edge.index) < edge)
+        {
+            connect(merges[next_merge].edge.u, merges[next_merge].edge.v);
+            next_merge++;
+        }
+    }
+
+    static int64_t getTriangle(int u, int v, int w)
+    {
+        int a = min({u, v, w}), c = max({u, v, w});
+        int b = u + v + w - a - c;
+        return static_cast<int64_t>(c) * (c - 1) * (c - 2) / 6 + static_cast<int64_t>(b) * (b - 1) / 2 + a;
+    }
+
+    void enumerate(int x, int u, int v, double value, vector<Interval> &intervals)
+    {
+        current = x;
+        for (int w : seen_vertices)
+        {
+            seen[w] = 0;
+            seeds[w].clear();
+        }
+        seen_vertices.clear();
+
+        // step 1: triangles with another active edge
+        for (int a : {u, v})
+        {
+            int b = a == u ? v : u;
+            // (a, w) is an earlier active edge, so x is youngest exactly when (b, w) is earlier too
+            for (auto [rank, w] : by_vertex[a])
+            {
+                if (isBefore(b, w))
+                {
+                    if (!seen[w])
+                    {
+                        seen[w] = 1;
+                        seen_vertices.push_back(w);
+                    }
+                    seeds[w].push_back(rank);
+                }
+            }
+        }
+
+        // a new birth starts as R[x] = {x}; most die at once in step 2, so the sets are only
+        // stored once a triangle has to update them
+        bool fresh = true;
+        auto store = [&]()
+        {
+            if (fresh)
+            {
+                R.assign(x, {x});
+                inverse.add(x, x, R);
+                fresh = false;
+            }
+        };
+
+        for (int w : seen_vertices)
+        {
+            store();
+            bar.clear();
+            if (R.contains(x))
+            {
+                bar = R.at(x);
+            }
+            for (int rank : seeds[w])
+            {
+                // a seed that became inactive meanwhile has r = 0
+                if (R.contains(rank))
+                {
+                    RankSets::toggle(bar, R.at(rank), buffer);
+                }
+            }
+            if (!bar.empty())
+            {
+                resolve(value, getTriangle(u, v, w), intervals);
+            }
+        }
+
+        // step 2: if x is still active, one more triangle with x as youngest edge kills it
+        if (fresh || R.contains(x))
+        {
+            int w = findLeftover(u, v);
+            if (w != -1)
+            {
+                if (fresh)
+                {
+                    // x is still the singleton {x}, so it simply dies at its own value
+                    return;
+                }
+                bar = R.at(x);
+                resolve(value, getTriangle(u, v, w), intervals);
+            }
+        }
+
+        store();
+        if (R.contains(x))
+        {
+            by_vertex[u].emplace_back(x, v);
+            by_vertex[v].emplace_back(x, u);
+        }
+    }
+
+    // any vertex joined to both ends by earlier edges closes a triangle with x as youngest edge
+    int findLeftover(int u, int v) const
+    {
+        const uint64_t *rowU = &before[static_cast<size_t>(u) * words];
+        const uint64_t *rowV = &before[static_cast<size_t>(v) * words];
+        for (int k = 0; k < words; k++)
+        {
+            uint64_t common = rowU[k] & rowV[k];
+            while (common)
+            {
+                int w = k * 64 + countr_zero(common);
+                common &= common - 1;
+                if (!seen[w])
+                {
+                    return w;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // the triangle kills the youngest class in bar; every set holding it absorbs bar
+    void resolve(double value, int64_t triangle, vector<Interval> &intervals)
+    {
+        int64_t j = bar.back();
+        inverse.collect(j, touched, R);
+        for (int64_t z : touched)
+        {
+            vector<int64_t> &set = R.at(z);
+            RankSets::toggle(set, bar, buffer);
+            // every y in bar changed membership in R[z]
+            for (int64_t y : bar)
+            {
+                if (y != j)
+                {
+                    if (binary_search(set.begin(), set.end(), y))
+                    {
+                        inverse.add(y, z, R);
+                    }
+                    else
+                    {
+                        inverse.remove(y, R);
+                    }
+                }
+            }
+            if (set.empty())
+            {
+                R.erase(z);
+                if (z != current)
+                {
+                    unregister(z);
+                }
+            }
+        }
+        inverse.erase(j);
+
+        if (births[j].first != value)
+        {
+            intervals.emplace_back(1, births[j].first, value, -1, -1, births[j].second, triangle);
+        }
+    }
+
+    void unregister(int64_t rank)
+    {
+        Edge edge = Edge::fromIndex(births[rank].second, births[rank].first);
+        for (int a : {edge.u, edge.v})
+        {
+            auto &list = by_vertex[a];
+            for (size_t k = 0; k < list.size(); k++)
+            {
+                if (list[k].first == rank)
+                {
+                    list[k] = list.back();
+                    list.pop_back();
+                    break;
+                }
+            }
+        }
+    }
+};
 
 // idea from: Kapulkin and Kershaw, RedZeD (2026), section 3, streaming the lower dimensions and active
 // enumeration in the top one
@@ -3345,27 +3446,53 @@ public:
             distanceMatrix = DistanceMatrix(0);
             return runActive(pass, n, std::move(h0), start, filtrationTime, cycles);
         }
-
-        // idea from: Bauer, Ripser (2021), sparse distance matrix below the threshold
-        // a dense coface search reads every vertex, a sparse one only the shortest neighbour list
-        int n = distanceMatrix.size();
-        size_t edges = h0.candidates.size() + h0.merges.size();
-#if defined(HOMOLOGY_FORCE_SPARSE)
-        // lets the tests run every input through one path or the other
-        bool sparse = true;
-#elif defined(HOMOLOGY_FORCE_DENSE)
-        bool sparse = false;
-#else
-        // measured crossover: sparse wins below about 40% of all pairs
-        // h0 alone never searches cofaces, so the graph would be built for nothing
-        bool sparse = options.max_dim >= 1 && edges < 0.35 * n * (n - 1.0) / 2;
-#endif
-        if (sparse)
+        if (isSparse(distanceMatrix.size(), h0, options))
         {
+            // the neighbour lists come from the edges alone
+            int n = distanceMatrix.size();
+            distanceMatrix = DistanceMatrix(0);
             SparseGraph source(n, h0);
             return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
         }
+        DenseRips source(distanceMatrix, threshold);
+        return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
+    }
 
+    // a point cloud: the edges come from distances computed a row at a time, so no matrix is built unless
+    // dense cohomology needs it
+    static vector<Interval> reduction(const vector<Point> &points, const Options &options, double &threshold,
+                                      double &filtrationTime, vector<Cycle> *cycles = nullptr)
+    {
+        auto start = Clock::now();
+        PointDistances distances(points);
+        // with no threshold and no homology pass the reduction is dense, and computing every distance
+        // once into the matrix beats the four passes over the points
+        if (!options.threshold && getActiveDim(distances.size(), options, cycles) == 0)
+        {
+            return reduction(DistanceMatrix::fromRows(distances), options, threshold, filtrationTime, cycles);
+        }
+        // getH0 checks every distance it reads, so a given threshold needs no pass of its own
+        if (options.threshold)
+        {
+            threshold = *options.threshold;
+        }
+        else
+        {
+            threshold = distances.getRadius();
+            cout << "Enclosing radius " << threshold << endl;
+        }
+        auto h0 = Persistence::getH0(distances, threshold);
+        if (int pass = getActivePass(distances.size(), options, cycles, h0))
+        {
+            return runActive(pass, distances.size(), std::move(h0), start, filtrationTime, cycles);
+        }
+        if (isSparse(distances.size(), h0, options))
+        {
+            SparseGraph source(distances.size(), h0);
+            return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
+        }
+        // the matrix rows come from the same getRow as the edges, so the two agree to the bit
+        auto distanceMatrix = DistanceMatrix::fromRows(distances);
         DenseRips source(distanceMatrix, threshold);
         return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
     }
@@ -3399,15 +3526,31 @@ public:
     }
 
 private:
-    // 0 for cohomology, else the top dimension of the homology pass that replaces it
-    static int getActivePass(int n, const Options &options, vector<Cycle> *cycles, const H0Result &h0)
+    // idea from: Bauer, Ripser (2021), sparse distance matrix below the threshold
+    // a dense coface search reads every vertex, a sparse one only the shortest neighbour list
+    static bool isSparse(int n, const H0Result &h0, const Options &options)
+    {
+#if defined(HOMOLOGY_FORCE_SPARSE)
+        // lets the tests run every input through one path or the other
+        return true;
+#elif defined(HOMOLOGY_FORCE_DENSE)
+        return false;
+#endif
+        size_t edges = h0.candidates.size() + h0.merges.size();
+        // measured crossover: sparse wins below about 40% of all pairs
+        // h0 alone never searches cofaces, so the graph would be built for nothing
+        return options.max_dim >= 1 && edges < 0.35 * n * (n - 1.0) / 2;
+    }
+
+    // the top dimension a homology pass could take before the edges are known, or 0
+    static int getActiveDim(int n, const Options &options, vector<Cycle> *cycles)
     {
 #if defined(HOMOLOGY_NO_ACTIVE)
         return 0;
 #endif
         // cycle representatives come from the cohomology pivots
         int lastDim = min(options.max_dim, n - 1);
-        if ((options.want_cycles && cycles) || h0.candidates.empty() || lastDim < 1 || lastDim > 3)
+        if ((options.want_cycles && cycles) || lastDim < 1 || lastDim > 3)
         {
             return 0;
         }
@@ -3416,12 +3559,27 @@ private:
         {
             return 0;
         }
-        // one adjacency bit per vertex pair in each plane, and on a sparse graph the bits must not dwarf
-        // the edge list itself; ranks are ints in the h1 pass
+        return getBitsetBytes(n, lastDim) > ACTIVE_BITSET_BYTES ? 0 : lastDim;
+    }
+
+    // one adjacency bit per vertex pair in each plane
+    static size_t getBitsetBytes(int n, int lastDim)
+    {
         size_t planes = lastDim == 1 ? 1 : (lastDim == 2 ? 3 : 2);
-        size_t bits = planes * static_cast<size_t>(n) * ((n + 63) / 64) * 8;
+        return planes * static_cast<size_t>(n) * ((n + 63) / 64) * 8;
+    }
+
+    // 0 for cohomology, else the top dimension of the homology pass that replaces it
+    static int getActivePass(int n, const Options &options, vector<Cycle> *cycles, const H0Result &h0)
+    {
+        int lastDim = getActiveDim(n, options, cycles);
+        if (lastDim == 0 || h0.candidates.empty())
+        {
+            return 0;
+        }
+        // on a sparse graph the bits must not dwarf the edge list itself; ranks are ints in the h1 pass
         size_t edges = h0.candidates.size() + h0.merges.size();
-        if (bits > ACTIVE_BITSET_BYTES || bits > 4 * sizeof(Entry) * edges ||
+        if (getBitsetBytes(n, lastDim) > 4 * sizeof(Entry) * edges ||
             h0.candidates.size() >= static_cast<size_t>(numeric_limits<int>::max()))
         {
             return 0;
@@ -4344,6 +4502,12 @@ int main(int argc, char **argv)
                 intervals = Coboundary::reduction(numberOfVertices, std::move(edges), options, threshold,
                                                   filtrationTime, &timings, &cycles);
             }
+        }
+        else if (format == "points" && !weightsFile && !boundary && options.max_dim >= 1)
+        {
+            auto points = Input::loadFromFile(input);
+            start = Clock::now();
+            intervals = Coboundary::reduction(points, options, threshold, filtrationTime, &cycles);
         }
         else
         {
