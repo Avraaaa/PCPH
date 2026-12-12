@@ -676,6 +676,10 @@ public:
     // pairs a slab reads every row instead
     static constexpr double MAX_SHARE = 0.5;
 #endif
+    // the cuts of a cell on each axis for the cover radius: a piece's bound exceeds the true radius by at most
+    // the piece's diagonal, a quarter of the cell's, and 4^3 pieces per cell keep the work at 64 bounds a
+    // candidate (section 1.16)
+    static constexpr int PIECES = 4;
 
     // a grid only pays when the cells are many and the dimension low
     static bool isUseful(const PointDistances &distances)
@@ -705,12 +709,14 @@ public:
         number_of_vertices = distances.size();
         dimension = distances.getDimension();
         int n = number_of_vertices;
-        array<double, MAX_DIMENSION> lowest = {};
+        lowest.fill(0.0);
+        highest.fill(0.0);
         array<double, MAX_DIMENSION> extent = {};
         for (size_t k = 0; k < dimension && n > 0; k++)
         {
             auto [low, high] = minmax_element(distances.getAxis(k), distances.getAxis(k) + n);
             lowest[k] = *low;
+            highest[k] = *high;
             extent[k] = *high - *low;
         }
         // cubic cells of about cellPoints points each, over the axes at least one cell wide: a narrower axis would
@@ -842,6 +848,152 @@ public:
         hits.resize(n);
     }
 
+    // idea from: Smith, Kurlin (2022), Proposition 3.1, an edge with a point closer to both its ends
+    // a length past which every edge (u, v) has a point w with (u, w) and (v, w) both strictly shorter, as the
+    // engine computes them, or infinity: the point nearest the midpoint lies within the cover radius r of it,
+    // so both are shorter once the edge is longer than 2 r, and the margins take in the rounding of every
+    // computed length (section 1.16)
+    double getCutoff(double threshold) const
+    {
+        // the largest distance between two points is at most the sum of the extents, and a computed length errs
+        // by under 4 units in the last place of that, and by under 1e-161 where squares underflow
+        double reach = 0.0;
+        for (size_t k = 0; k < dimension; k++)
+        {
+            reach += highest[k] - lowest[k];
+        }
+        double error = reach * 1e-13 + 1e-150;
+        double radius = getCoverRadius((threshold - 4 * error) / 2);
+        double cutoff = (2 * radius + 4 * error) * (1 + 1e-12);
+        return cutoff < threshold ? cutoff : numeric_limits<double>::infinity();
+    }
+
+    // at most the distance from any point of the bounding box to its nearest input point, or infinity once that
+    // would pass limit: each cell is cut into pieces, and a piece is bounded by its farthest corner from the best
+    // point in the cells around it; the cuts chain from the lowest coordinate to the highest, so the pieces
+    // cover the box however the cuts round, and the result is inflated past the rounding of its own sums
+    double getCoverRadius(double limit) const
+    {
+        if (!(limit > 0.0))
+        {
+            return numeric_limits<double>::infinity();
+        }
+        int n = number_of_vertices;
+        array<int, MAX_DIMENSION> pieces = {};
+        array<vector<double>, MAX_DIMENSION> cuts;
+        for (size_t k = 0; k < MAX_DIMENSION; k++)
+        {
+            double extent = highest[k] - lowest[k];
+            if (!isfinite(extent))
+            {
+                return numeric_limits<double>::infinity();
+            }
+            pieces[k] = extent > 0.0 ? sides[k] * PIECES : 1;
+            cuts[k].resize(pieces[k] + 1);
+            for (int j = 0; j <= pieces[k]; j++)
+            {
+                cuts[k][j] = j == pieces[k] ? highest[k] : lowest[k] + j * (extent / pieces[k]);
+            }
+        }
+        // while no search widens, a point is a candidate in at most 27 cells, for at most 64 pieces each, and a
+        // cell probes at most 9 rows, with at most 8 n cells: 5,256 n units in all, under half the budget, so a
+        // search that has to widen far (dense clusters with empty space between) gives up instead of rereading
+        // the clusters for every cell; a floor of about a millisecond keeps the cutoff of small clouds,
+        // whose few cells often all have to widen
+        size_t budget = size_t(2) * 64 * 27 * MAX_DIMENSION * n + (size_t(1) << 20);
+        size_t work = 0;
+        double worst = 0.0;
+        double bound = limit * limit;
+        array<vector<double>, MAX_DIMENSION> near;
+        vector<double> sums;
+        array<int, MAX_DIMENSION> at = {};
+        for (at[0] = 0; at[0] < sides[0]; at[0]++)
+        {
+            for (at[1] = 0; at[1] < sides[1]; at[1]++)
+            {
+                for (at[2] = 0; at[2] < sides[2]; at[2]++)
+                {
+                    // the cells within one step on each axis, widened a step at a time until they hold a point:
+                    // a far point gives a bound past the limit, so an empty region ends the search early
+                    size_t count = 0;
+                    for (int ring = 1; count == 0; ring++)
+                    {
+                        if (ring > max({sides[0], sides[1], sides[2]}))
+                        {
+                            return numeric_limits<double>::infinity();
+                        }
+                        for (size_t k = 0; k < dimension; k++)
+                        {
+                            near[k].clear();
+                        }
+                        for (int bx = max(at[0] - ring, 0); bx <= min(at[0] + ring, sides[0] - 1); bx++)
+                        {
+                            for (int by = max(at[1] - ring, 0); by <= min(at[1] + ring, sides[1] - 1); by++)
+                            {
+                                work++;
+                                int row = (bx * sides[1] + by) * sides[2];
+                                int begin = starts[row + max(at[2] - ring, 0)];
+                                int end = starts[row + min(at[2] + ring, sides[2] - 1) + 1];
+                                for (size_t k = 0; k < dimension; k++)
+                                {
+                                    near[k].insert(near[k].end(), coords.begin() + k * n + begin,
+                                                   coords.begin() + k * n + end);
+                                }
+                            }
+                        }
+                        count = near[0].size();
+                        if (work > budget)
+                        {
+                            return numeric_limits<double>::infinity();
+                        }
+                    }
+                    sums.resize(count);
+                    // the pieces of this cell: all of its slice on an axis with an extent, the one piece otherwise
+                    array<int, MAX_DIMENSION> first = {};
+                    array<int, MAX_DIMENSION> last = {};
+                    for (size_t k = 0; k < MAX_DIMENSION; k++)
+                    {
+                        first[k] = pieces[k] == 1 ? 0 : at[k] * PIECES;
+                        last[k] = pieces[k] == 1 ? 1 : first[k] + PIECES;
+                    }
+                    array<int, MAX_DIMENSION> piece = {};
+                    for (piece[0] = first[0]; piece[0] < last[0]; piece[0]++)
+                    {
+                        for (piece[1] = first[1]; piece[1] < last[1]; piece[1]++)
+                        {
+                            for (piece[2] = first[2]; piece[2] < last[2]; piece[2]++)
+                            {
+                                work += count * dimension;
+                                if (work > budget)
+                                {
+                                    return numeric_limits<double>::infinity();
+                                }
+                                fill(sums.begin(), sums.end(), 0.0);
+                                for (size_t k = 0; k < dimension; k++)
+                                {
+                                    double low = cuts[k][piece[k]];
+                                    double high = cuts[k][piece[k] + 1];
+                                    const double *values = near[k].data();
+                                    for (size_t q = 0; q < count; q++)
+                                    {
+                                        double far = max(abs(values[q] - low), abs(values[q] - high));
+                                        sums[q] += far * far;
+                                    }
+                                }
+                                worst = max(worst, *min_element(sums.begin(), sums.end()));
+                                if (worst > bound)
+                                {
+                                    return numeric_limits<double>::infinity();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return sqrt(worst) * (1 + 1e-12) + 1e-150;
+    }
+
     // about the share of all pairs that forEachPair would read for this range, from the cell pairs at each
     // offset as if every cell held as many points
     double getShare(double keyLowest, double keyHighest) const
@@ -916,6 +1068,8 @@ private:
     int number_of_vertices;
     size_t dimension;
     array<int, MAX_DIMENSION> sides;
+    array<double, MAX_DIMENSION> lowest;
+    array<double, MAX_DIMENSION> highest;
     // coordinates in cell order, one array per axis, and the vertex each point was
     vector<double> coords;
     vector<int> vertices;
@@ -1795,6 +1949,7 @@ public:
                       // a limit of the whole count makes exactly one slab
                       assert(edges.empty());
                       edges = std::move(slab);
+                      return true;
                   });
         return mergeEdges(distanceMatrix.size(), std::move(edges), distanceMatrix.births, threshold);
     }
@@ -1807,48 +1962,73 @@ public:
     static EdgeHistogram countEdges(const Distances &distanceMatrix, double threshold)
     {
         int n = distanceMatrix.size();
+        vector<double> buffer;
+        return getHistogram(threshold, [&](auto visit)
+                            {
+                                for (int i = 0; i < n; i++)
+                                {
+                                    const double *row = distanceMatrix.getRow(i, buffer);
+                                    for (int j = 0; j < i; j++)
+                                    {
+                                        double distance = row[j];
+                                        if (!isfinite(distance) || distance < 0)
+                                        {
+                                            throw invalid_argument("invalid distance");
+                                        }
+                                        if (distance <= threshold)
+                                        {
+                                            visit(distance);
+                                        }
+                                    }
+                                }
+                            });
+    }
+
+    // the same histogram from a grid of the points, which reads only the cells that can hold an edge up to the
+    // threshold; the pass over every pair has already checked the distances
+    static EdgeHistogram countEdges(const PointDistances &distances, PointGrid &grid, double threshold)
+    {
+        auto [keyLowest, keyHighest] = getKeyRange<PointDistances>(0.0, threshold);
+#if !defined(HOMOLOGY_NO_GRID)
+        if (grid.getShare(keyLowest, keyHighest) <= PointGrid::MAX_SHARE)
+        {
+            return getHistogram(threshold, [&](auto visit)
+                                {
+                                    grid.forEachPair(keyLowest, keyHighest, [&](double key, int, int)
+                                                     {
+                                                         visit(PointDistances::getValue(key));
+                                                     });
+                                });
+        }
+#endif
+        return countEdges(distances, threshold);
+    }
+
+    // the histogram of the lengths forEach(visit) passes to visit, all at most the threshold; an infinite
+    // threshold, or one far above the longest edge, crowds the coarse buckets, so a second call rescales by
+    // the longest edge
+    template <class ForEach>
+    static EdgeHistogram getHistogram(double threshold, ForEach forEach)
+    {
         EdgeHistogram histogram;
         histogram.sizes.assign(COARSE_BUCKETS, 0);
         histogram.scale = getScale(threshold);
-        vector<double> buffer;
-        for (int i = 0; i < n; i++)
-        {
-            const double *row = distanceMatrix.getRow(i, buffer);
-            for (int j = 0; j < i; j++)
-            {
-                double distance = row[j];
-                if (!isfinite(distance) || distance < 0)
-                {
-                    throw invalid_argument("invalid distance");
-                }
-                if (distance <= threshold)
+        forEach([&](double distance)
                 {
                     histogram.count++;
                     histogram.largest = max(histogram.largest, distance);
                     histogram.sizes[getBucket(distance, histogram.scale)]++;
-                }
-            }
-        }
-        // an infinite threshold, or one far above the longest edge, crowds the coarse buckets: rescale by
-        // the longest edge, at the cost of one more pass
+                });
         vector<size_t> &sizes = histogram.sizes;
         if (histogram.count > 64 * COARSE_BUCKETS && *max_element(sizes.begin(), sizes.end()) > histogram.count / 8 &&
             getScale(histogram.largest) != histogram.scale)
         {
             histogram.scale = getScale(histogram.largest);
             fill(sizes.begin(), sizes.end(), 0);
-            for (int i = 0; i < n; i++)
-            {
-                const double *row = distanceMatrix.getRow(i, buffer);
-                for (int j = 0; j < i; j++)
-                {
-                    double distance = row[j];
-                    if (distance <= threshold)
+            forEach([&](double distance)
                     {
                         sizes[getBucket(distance, histogram.scale)]++;
-                    }
-                }
-            }
+                    });
         }
         return histogram;
     }
@@ -1857,28 +2037,35 @@ public:
     // never more than one per 16 edges, plus one
     static constexpr size_t SORT_SPARE_EDGES = size_t(1) << 20;
 
-    // the edges in filtration order, handed to consume one slab at a time; each slab is regenerated by one
-    // pass over the pairs, so a slab limit below the edge count trades passes for memory, and no slab holds
-    // more than the limit
+    // the edges in filtration order, handed to consume one slab at a time until it returns false; each slab is
+    // regenerated by one pass over the pairs, so a slab limit below the edge count trades passes for memory, and
+    // no slab holds more than the limit
     template <class Distances, class Consume>
     static void fillEdges(const Distances &distanceMatrix, double threshold, const EdgeHistogram &histogram,
-                          size_t slabLimit, Consume consume)
+                          size_t slabLimit, Consume consume, PointGrid *grid = nullptr)
     {
-        vector<EdgeSlab> plans = planSlabs(distanceMatrix, threshold, histogram, max<size_t>(1, slabLimit));
+#if defined(HOMOLOGY_NO_GRID)
+        // planning and filling both read the rows
+        grid = nullptr;
+#endif
+        vector<EdgeSlab> plans = planSlabs(distanceMatrix, threshold, histogram, max<size_t>(1, slabLimit), grid);
         size_t largest = 0;
         for (const EdgeSlab &plan : plans)
         {
             largest = max(largest, plan.size);
         }
-        // a point cloud filled in several slabs reads, for each, only the cells that can hold its lengths; the
-        // grid is built first, so its temporary arrays are gone before the slab is reserved
-        optional<PointGrid> grid;
+        // a point cloud filled in several slabs reads, for each, only the cells that can hold its lengths; a grid
+        // built here is built first, so its temporary arrays are gone before the slab is reserved, and only for
+        // several slabs, as the budget counts it only then; the caller's grid is counted in its budget and may
+        // serve a single slab too
+        optional<PointGrid> own;
         if constexpr (is_same_v<Distances, PointDistances>)
         {
 #if !defined(HOMOLOGY_NO_GRID)
-            if (plans.size() > 1 && PointGrid::isUseful(distanceMatrix))
+            if (!grid && plans.size() > 1 && PointGrid::isUseful(distanceMatrix))
             {
-                grid.emplace(distanceMatrix);
+                own.emplace(distanceMatrix);
+                grid = &*own;
             }
 #endif
         }
@@ -1911,19 +2098,7 @@ public:
                 assert(cursor[bucket] < ends[bucket]);
                 slab[cursor[bucket]++] = {distance, key};
             };
-            double highest = getHighest(plan, threshold);
-            auto [keyLowest, keyHighest] = getKeyRange<Distances>(plan.low_value, max(plan.low_value, highest));
-            if (grid && plan.low_value <= highest && grid->getShare(keyLowest, keyHighest) <= PointGrid::MAX_SHARE)
-            {
-                grid->forEachPair(keyLowest, keyHighest, [&](double key, int i, int j)
-                                  {
-                                      add(Distances::getValue(key), i, j);
-                                  });
-            }
-            else
-            {
-                forEachPair(distanceMatrix, plan.low_value, highest, buffer, add);
-            }
+            forEachPair(distanceMatrix, grid, plan.low_value, getHighest(plan, threshold), buffer, add);
             // the plan's counts and the fill must agree, or a pair is lost or two slabs share one
             for (size_t b = plan.first; b < plan.last; b++)
             {
@@ -1940,7 +2115,10 @@ public:
                                spare);
                 }
             }
-            consume(slab);
+            if (!consume(slab))
+            {
+                return;
+            }
         }
     }
 
@@ -2122,6 +2300,26 @@ private:
         }
     }
 
+    // the same, from a grid of the points when it would read at most PointGrid::MAX_SHARE of the pairs
+    template <class Distances, class Visit>
+    static void forEachPair(const Distances &distanceMatrix, PointGrid *grid, double lowest, double highest,
+                            vector<double> &buffer, Visit visit)
+    {
+        if (grid && lowest <= highest)
+        {
+            auto [keyLowest, keyHighest] = getKeyRange<Distances>(lowest, highest);
+            if (grid->getShare(keyLowest, keyHighest) <= PointGrid::MAX_SHARE)
+            {
+                grid->forEachPair(keyLowest, keyHighest, [&](double key, int i, int j)
+                                  {
+                                      visit(Distances::getValue(key), i, j);
+                                  });
+                return;
+            }
+        }
+        forEachPair(distanceMatrix, lowest, highest, buffer, visit);
+    }
+
     // the keys whose lengths lie in [lowest, highest], as a closed range
     template <class Distances>
     static pair<double, double> getKeyRange(double lowest, double highest)
@@ -2170,7 +2368,7 @@ private:
     // the limit is split on its own
     template <class Distances>
     static vector<EdgeSlab> planSlabs(const Distances &distanceMatrix, double threshold,
-                                      const EdgeHistogram &histogram, size_t limit)
+                                      const EdgeHistogram &histogram, size_t limit, PointGrid *grid = nullptr)
     {
         const vector<size_t> &sizes = histogram.sizes;
         size_t slabs = histogram.count == 0 ? 1 : (histogram.count - 1) / limit + 1;
@@ -2200,7 +2398,7 @@ private:
             {
                 // as few pieces as the limit allows, of even size, so the largest is no bigger than it must be
                 size_t pieces = (sizes[b] - 1) / limit + 1;
-                splitBucket(distanceMatrix, threshold, histogram, b, (sizes[b] + pieces - 1) / pieces, plans);
+                splitBucket(distanceMatrix, threshold, histogram, b, (sizes[b] + pieces - 1) / pieces, plans, grid);
                 close(b + 1);
                 continue;
             }
@@ -2219,7 +2417,7 @@ private:
     // it; each level of digits costs one counting pass over the pairs
     template <class Distances>
     static void splitBucket(const Distances &distanceMatrix, double threshold, const EdgeHistogram &histogram,
-                            size_t b, size_t limit, vector<EdgeSlab> &plans)
+                            size_t b, size_t limit, vector<EdgeSlab> &plans, PointGrid *grid)
     {
         auto add = [&](double lowValue, int64_t lowKey, double highValue, int64_t highKey, size_t size)
         {
@@ -2251,7 +2449,7 @@ private:
         splitRange(low, high, histogram.sizes[b], limit,
                    [&](uint64_t first, uint64_t last, auto record)
                    {
-                       forEachPair(distanceMatrix, bit_cast<double>(first), bit_cast<double>(last), buffer,
+                       forEachPair(distanceMatrix, grid, bit_cast<double>(first), bit_cast<double>(last), buffer,
                                    [&](double distance, int, int)
                                    {
                                        record(bit_cast<uint64_t>(distance + 0.0));
@@ -2268,7 +2466,7 @@ private:
                        splitRange(0, largestKey, size, limit,
                                   [&](uint64_t from, uint64_t to, auto record)
                                   {
-                                      forEachPair(distanceMatrix, value, value, buffer,
+                                      forEachPair(distanceMatrix, grid, value, value, buffer,
                                                   [&](double, int i, int j)
                                                   {
                                                       uint64_t key = static_cast<uint64_t>(Edge::getKey(j, i));
@@ -3272,6 +3470,12 @@ public:
         current_record = {value, Edge::getKey(u, v)};
         enumerate(x, u, v, value, intervals);
         connect(u, v);
+    }
+
+    // a set is stored only while it is not empty, and its record with it
+    bool isEmpty() const
+    {
+        return records.size() == 0;
     }
 
     void finish(vector<Interval> &intervals)
@@ -4697,16 +4901,20 @@ private:
 
 class Coboundary
 {
-    // 128 MB of adjacency bits covers about 32,000 vertices
+    // the planes of the h2 and h3 passes: 128 MB covers about 19,000 vertices in h2
     static constexpr size_t ACTIVE_BITSET_BYTES = size_t(128) << 20;
     // the most edges one slab of a streamed h1 pass holds, 16 bytes each, and the fewest a memory budget may
     // leave it: below that the passes over the pairs cost more than the memory they save
 #if defined(HOMOLOGY_SLAB_EDGES)
     static constexpr size_t SLAB_EDGES = HOMOLOGY_SLAB_EDGES;
     static constexpr size_t MIN_SLAB_EDGES = HOMOLOGY_SLAB_EDGES;
+    // the share of the certified prefix planned before the rest streams: the checked build plans half, so
+    // every test also resumes past the prefix, which a correct certificate never needs
+    static constexpr double PREFIX_FRACTION = 0.5;
 #else
     static constexpr size_t SLAB_EDGES = size_t(1) << 24;
     static constexpr size_t MIN_SLAB_EDGES = size_t(1) << 16;
+    static constexpr double PREFIX_FRACTION = 1.0;
 #endif
     // the sort's spare buffer and its counts, each freed before it grows, so never held twice
     static constexpr size_t SORT_SPARE_BYTES = Persistence::SORT_SPARE_EDGES * sizeof(pair<double, int64_t>) +
@@ -4726,8 +4934,7 @@ public:
         auto histogram = Persistence::countEdges(distanceMatrix, threshold);
         if (canStream(distanceMatrix, options, cycles, histogram))
         {
-            return streamActive(distanceMatrix, threshold, histogram,
-                                getSlabLimit(distanceMatrix, 0, histogram.count, options), start, filtrationTime, cycles,
+            return streamActive(distanceMatrix, threshold, histogram, options, 0, start, filtrationTime, cycles,
                                 [&]()
                                 {
                                     distanceMatrix = DistanceMatrix(0);
@@ -4763,7 +4970,7 @@ public:
         PointDistances distances(points);
         // with no threshold and no homology pass the reduction is dense, and computing every distance
         // once into the matrix beats the four passes over the points
-        if (!options.threshold && getActiveDim(distances.size(), options, cycles) == 0)
+        if (!options.threshold && getActiveDim(distances.size(), options, cycles, true) == 0)
         {
             return reduction(DistanceMatrix::fromRows(distances), options, threshold, filtrationTime, cycles);
         }
@@ -4780,9 +4987,8 @@ public:
         auto histogram = Persistence::countEdges(distances, threshold);
         if (canStream(distances, options, cycles, histogram))
         {
-            return streamActive(distances, threshold, histogram,
-                                getSlabLimit(distances, getPointBytes(points), histogram.count, options), start, filtrationTime,
-                                cycles, []()
+            return streamActive(distances, threshold, histogram, options, getPointBytes(points), start,
+                                filtrationTime, cycles, []()
                                 {
                                 });
         }
@@ -4850,7 +5056,8 @@ private:
     }
 
     // the top dimension a homology pass could take before the edges are known, or 0
-    static int getActiveDim(int n, const Options &options, vector<Cycle> *cycles)
+    // streamed: for the streamed h1 pass, whose plane replaces the edge list of a dense input
+    static int getActiveDim(int n, const Options &options, vector<Cycle> *cycles, bool streamed = false)
     {
 #if defined(HOMOLOGY_NO_ACTIVE)
         return 0;
@@ -4865,6 +5072,14 @@ private:
         if (lastDim == 3 && n > 8192)
         {
             return 0;
+        }
+        // the streamed h1 pass has one plane of n^2 bits, a thirty-second of the distance matrix that dense
+        // cohomology would build instead, so it has no cap of its own (canStream weighs it against the edges);
+        // a sparse input past the cap keeps sparse cohomology, whose search starts from the shorter neighbour
+        // list where active h1 would scan the live lists of both ends
+        if (lastDim == 1 && streamed)
+        {
+            return 1;
         }
         return getBitsetBytes(n, lastDim) > ACTIVE_BITSET_BYTES ? 0 : lastDim;
     }
@@ -4909,7 +5124,8 @@ private:
     // what the caller keeps alive beside it), the plane, the sort's spare buffer and the per-vertex arrays are
     // paid for; the live h1 sets are not counted, as nothing bounds them in advance
     template <class Distances>
-    static size_t getSlabLimit(const Distances &distances, size_t held, size_t edges, const Options &options)
+    static size_t getSlabLimit(const Distances &distances, size_t held, size_t edges, const Options &options,
+                               bool holdsGrid = false)
     {
         if (!options.memory_budget)
         {
@@ -4923,11 +5139,11 @@ private:
         {
             return max(budget > fixed ? (budget - fixed) / sizeof(Entry) : 0, MIN_SLAB_EDGES);
         };
-        // the grid is built only for several slabs: charging it when one slab fits would split the edges, and
-        // the second pass would cost more than the grid saves
+        // the slab pass builds a grid only for several slabs: charging it when one slab fits would split the
+        // edges, and the second pass would cost more than the grid saves; the cutoff's grid is held anyway
         if constexpr (is_same_v<Distances, PointDistances>)
         {
-            if (getLimit() < edges)
+            if (holdsGrid || getLimit() < edges)
             {
                 fixed += PointGrid::getBytes(distances);
             }
@@ -4952,7 +5168,8 @@ private:
                           const EdgeHistogram &histogram)
     {
         int n = distances.size();
-        return getActiveDim(n, options, cycles) == 1 && getBitsetBytes(n, 1) <= 4 * sizeof(Entry) * histogram.count &&
+        return getActiveDim(n, options, cycles, true) == 1 &&
+               getBitsetBytes(n, 1) <= 4 * sizeof(Entry) * histogram.count &&
                histogram.count < static_cast<size_t>(numeric_limits<int>::max());
     }
 
@@ -4960,9 +5177,10 @@ private:
     // record only for each birth that owns a set
     // release is called once the last slab is consumed, so an owned matrix can go before the output grows
     template <class Distances, class Release>
+    // held is what the caller keeps alive beside the distances, for the budget
     static vector<Interval> streamActive(const Distances &distances, double threshold, const EdgeHistogram &histogram,
-                                         size_t slabLimit, Clock::time_point start, double &filtrationTime,
-                                         vector<Cycle> *cycles, Release release)
+                                         const Options &options, size_t held, Clock::time_point start,
+                                         double &filtrationTime, vector<Cycle> *cycles, Release release)
     {
         if (cycles)
         {
@@ -4971,6 +5189,31 @@ private:
         cout << "Filtration done, took " << histogram.count << " edges" << endl;
         int n = distances.size();
         vector<double> births = distances.births;
+        // a point cloud can end early: past the certified length, once no class is alive, every edge closes a
+        // triangle with two earlier ones, so it neither joins two components nor leaves a cycle (section 1.16)
+        double cutoff = numeric_limits<double>::infinity();
+        optional<PointGrid> grid;
+        if constexpr (is_same_v<Distances, PointDistances>)
+        {
+#if !defined(HOMOLOGY_NO_CUTOFF)
+            if (births.empty() && PointGrid::isUseful(distances))
+            {
+                grid.emplace(distances);
+                cutoff = grid->getCutoff(threshold);
+                if (cutoff < threshold)
+                {
+                    cout << "Certified end at length " << cutoff << endl;
+                }
+                else if (histogram.count <= getSlabLimit(distances, held, histogram.count, options))
+                {
+                    // a failed certificate's grid still serves a stream of several slabs, which the budget
+                    // counts it for; beside one slab it would only be held
+                    grid.reset();
+                }
+            }
+#endif
+        }
+        size_t slabLimit = getSlabLimit(distances, held, histogram.count, options, grid.has_value());
         vector<Interval> intervals;
         vector<Interval> h0;
         {
@@ -4980,29 +5223,75 @@ private:
             // building and sorting the slabs is the filtration, Kruskal's loop and the h1 pass the reduction
             double consuming = 0.0;
             size_t slabs = 0;
-            Persistence::fillEdges(distances, threshold, histogram, slabLimit,
-                                   [&](vector<pair<double, int64_t>> &slab)
-                                   {
-                                       auto started = Clock::now();
-                                       slabs++;
-                                       for (auto [value, key] : slab)
-                                       {
-                                           Edge edge = Edge::fromKey(key, value);
-                                           int birth = dsu.unite(edge.u, edge.v);
-                                           if (birth == -1)
-                                           {
-                                               pass.addBirth(value, edge.u, edge.v, intervals);
-                                               continue;
-                                           }
-                                           killed[birth] = true;
-                                           double time = births.empty() ? 0.0 : births[birth];
-                                           h0.emplace_back(0, time, value, birth, -1, birth, edge.index);
-                                           pass.addTree(edge.u, edge.v);
-                                       }
-                                       consuming += Milliseconds(Clock::now() - started).count();
-                                   });
+            size_t taken = 0;
+            bool stopped = false;
+            // the edges up to here were taken from the certified prefix
+            double skipped = -numeric_limits<double>::infinity();
+            auto consume = [&](vector<pair<double, int64_t>> &slab)
+            {
+                auto started = Clock::now();
+                slabs++;
+                for (auto [value, key] : slab)
+                {
+                    if (value <= skipped)
+                    {
+                        continue;
+                    }
+                    // every later edge is at least as long, so certified too
+                    if (value > cutoff && pass.isEmpty())
+                    {
+                        stopped = true;
+                        break;
+                    }
+                    taken++;
+                    Edge edge = Edge::fromKey(key, value);
+                    int birth = dsu.unite(edge.u, edge.v);
+                    if (birth == -1)
+                    {
+                        pass.addBirth(value, edge.u, edge.v, intervals);
+                        continue;
+                    }
+                    killed[birth] = true;
+                    double time = births.empty() ? 0.0 : births[birth];
+                    h0.emplace_back(0, time, value, birth, -1, birth, edge.index);
+                    pass.addTree(edge.u, edge.v);
+                }
+                consuming += Milliseconds(Clock::now() - started).count();
+                return !stopped;
+            };
+            // with a cutoff, only the edges up to it are counted, planned and filled, from the grid: no class is
+            // alive there (section 1.16), so nothing follows; should one be, the rest streams as without one
+            if constexpr (is_same_v<Distances, PointDistances>)
+            {
+                // a failed certificate may keep its grid for the slabs, but has no prefix
+                if (grid && cutoff < threshold)
+                {
+                    double end = cutoff * PREFIX_FRACTION;
+                    // when the prefix holds every edge, the full count already describes it
+                    bool whole = histogram.largest <= end;
+                    EdgeHistogram prefix = whole ? histogram : Persistence::countEdges(distances, *grid, end);
+                    Persistence::fillEdges(distances, whole ? threshold : end, prefix, slabLimit, consume, &*grid);
+                    // the longest edge taken rather than the end: the same edges, and a resumed stream then
+                    // meets equal lengths at the boundary, which the tests need to see each taken once
+                    if (prefix.count > 0)
+                    {
+                        skipped = prefix.largest;
+                    }
+                    stopped = end >= cutoff && pass.isEmpty();
+                }
+            }
+            if (!stopped)
+            {
+                Persistence::fillEdges(distances, threshold, histogram, slabLimit, consume, grid ? &*grid : nullptr);
+            }
+            // the grid goes before the output grows
+            grid.reset();
             filtrationTime = Milliseconds(Clock::now() - start).count() - consuming;
             cout << "Streamed in " << slabs << " slabs of at most " << slabLimit << " edges" << endl;
+            if (stopped)
+            {
+                cout << "Stopped after " << taken << " edges" << endl;
+            }
             release();
             for (int i = 0; i < n; i++)
             {
