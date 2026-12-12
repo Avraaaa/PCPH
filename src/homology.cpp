@@ -129,6 +129,22 @@ public:
         return static_cast<int64_t>(v) * (v - 1) / 2 + u;
     }
 
+    // the vertices packed side by side, for u < v: ordered by v, then u, exactly as the index is, but
+    // unpacked with two shifts where the index needs a square root
+    static int64_t getKey(int u, int v)
+    {
+        return (static_cast<int64_t>(v) << 32) | static_cast<uint32_t>(u);
+    }
+
+    static Edge fromKey(int64_t key, double value)
+    {
+        int u = static_cast<int>(key & 0xffffffff);
+        int v = static_cast<int>(key >> 32);
+        Edge edge(u, v, value);
+        edge.index = getIndex(u, v);
+        return edge;
+    }
+
     // inverts getIndex: v is the largest vertex with C(v, 2) <= index
     static Edge fromIndex(int64_t index, double value)
     {
@@ -462,23 +478,35 @@ public:
 private:
     friend class DistanceMatrix;
 
+    // a string stream per line cost more than the reduction on a small cloud
     static vector<double> readRow(const string &line)
     {
-        istringstream ss(line);
         vector<double> row;
-        double value;
-
-        while (ss >> ws && !ss.eof())
+        const char *next = line.c_str();
+        const char *last = next + line.size();
+        while (true)
         {
-            if (!(ss >> value) || !isfinite(value))
+            while (next != last && isspace(static_cast<unsigned char>(*next)))
+            {
+                next++;
+            }
+            if (next == last)
+            {
+                return row;
+            }
+            // older libc++ has no floating-point from_chars; strtod also reads hexadecimal, which streams did not
+            char *end;
+            double value = strtod(next, &end);
+            if (end == next || !isfinite(value) || any_of(next, static_cast<const char *>(end), [](char c)
+                                                         {
+                                                             return c == 'x' || c == 'X';
+                                                         }))
             {
                 throw invalid_argument("invalid number");
             }
-
             row.push_back(value);
+            next = end;
         }
-
-        return row;
     }
 };
 
@@ -555,6 +583,19 @@ public:
             }
         }
         return sqrt(*min_element(largest.begin(), largest.end()));
+    }
+
+    // keys order the pairs as the distances do, and are cheaper: here the squared distances, whose square
+    // root, correctly rounded, never decreases
+    const double *getKeyRow(int i, vector<double> &row) const
+    {
+        getSquaredRow(i, row);
+        return row.data();
+    }
+
+    static double getValue(double key)
+    {
+        return sqrt(key);
     }
 
 private:
@@ -758,8 +799,19 @@ public:
         return distances.data() + rowStart(i);
     }
 
+    const double *getKeyRow(int i, vector<double> &buffer) const
+    {
+        return getRow(i, buffer);
+    }
+
+    static double getValue(double key)
+    {
+        return key;
+    }
+
 private:
     friend class Persistence;
+    friend class Coboundary;
 
     int number_of_vertices;
     vector<double> distances;
@@ -1107,6 +1159,30 @@ private:
     span<const double> births;
 };
 
+// the edges up to a threshold, counted and histogrammed by length in coarse buckets
+class EdgeHistogram
+{
+public:
+    size_t count = 0;
+    double largest = 0.0;
+    double scale = 0.0;
+    vector<size_t> sizes;
+};
+
+// the pairs (value, key) with low <= (value, key) < high in lexicographic order, which is the filtration's;
+// they lie in the coarse buckets [first, last), whole ones unless the slab is part of a single bucket
+class EdgeSlab
+{
+public:
+    double low_value = 0.0;
+    int64_t low_key = 0;
+    double high_value = 0.0;
+    int64_t high_key = 0;
+    size_t first = 0;
+    size_t last = 0;
+    size_t size = 0;
+};
+
 class Persistence
 {
 public:
@@ -1305,10 +1381,10 @@ public:
         sorted.reserve(edges.size());
         for (const Edge &edge : edges)
         {
-            sorted.emplace_back(edge.value, Edge::getIndex(edge.u, edge.v));
+            sorted.emplace_back(edge.value, Edge::getKey(edge.u, edge.v));
         }
         edges = vector<Edge>();
-        // pairs order by value, then index, as the filtration does
+        // pairs order by value, then key, which is the filtration's (value, index) order
         sort(sorted.begin(), sorted.end());
         return mergeEdges(numberOfVertices, std::move(sorted));
     }
@@ -1316,10 +1392,33 @@ public:
     template <class Distances>
     static H0Result getH0(const Distances &distanceMatrix, double threshold)
     {
+        return getH0(distanceMatrix, threshold, countEdges(distanceMatrix, threshold));
+    }
+
+    template <class Distances>
+    static H0Result getH0(const Distances &distanceMatrix, double threshold, const EdgeHistogram &histogram)
+    {
+        vector<pair<double, int64_t>> edges;
+        fillEdges(distanceMatrix, threshold, histogram, histogram.count, [&](vector<pair<double, int64_t>> &slab)
+                  {
+                      // a limit of the whole count makes exactly one slab
+                      assert(edges.empty());
+                      edges = std::move(slab);
+                  });
+        return mergeEdges(distanceMatrix.size(), std::move(edges), distanceMatrix.births, threshold);
+    }
+
+    // idea from: Kapulkin and Kershaw, RedZeD (2026), bucket sort of the edges by length
+    // two levels, as a radix sort does: a few thousand coarse buckets keep every write cursor in cache
+    // while filling, and each coarse bucket is then refined in cache; the threshold gives the coarse
+    // scale, so one pass validates, counts and histograms
+    template <class Distances>
+    static EdgeHistogram countEdges(const Distances &distanceMatrix, double threshold)
+    {
         int n = distanceMatrix.size();
-        // count first, so the list is allocated once at its final size rather than doubled
-        size_t count = 0;
-        double largest = 0.0;
+        EdgeHistogram histogram;
+        histogram.sizes.assign(COARSE_BUCKETS, 0);
+        histogram.scale = getScale(threshold);
         vector<double> buffer;
         for (int i = 0; i < n; i++)
         {
@@ -1333,64 +1432,97 @@ public:
                 }
                 if (distance <= threshold)
                 {
-                    count++;
-                    largest = max(largest, distance);
+                    histogram.count++;
+                    histogram.largest = max(histogram.largest, distance);
+                    histogram.sizes[getBucket(distance, histogram.scale)]++;
                 }
             }
         }
-
-        // idea from: Kapulkin and Kershaw, RedZeD (2026), bucket sort of the edges by length
-        // buckets of equal width give the order up to a bucket, and each small bucket is then
-        // sorted in cache, with no second buffer
-        size_t buckets = clamp<size_t>(count / 16, 1, size_t(1) << 22);
-        auto getBucket = [&](double distance)
+        // an infinite threshold, or one far above the longest edge, crowds the coarse buckets: rescale by
+        // the longest edge, at the cost of one more pass
+        vector<size_t> &sizes = histogram.sizes;
+        if (histogram.count > 64 * COARSE_BUCKETS && *max_element(sizes.begin(), sizes.end()) > histogram.count / 8 &&
+            getScale(histogram.largest) != histogram.scale)
         {
-            // dividing first keeps the product finite even for subnormal lengths
-            double position = largest > 0.0 ? distance / largest * static_cast<double>(buckets - 1) : 0.0;
-            return min(buckets - 1, static_cast<size_t>(position));
-        };
-        vector<size_t> cursor(buckets, 0);
-        for (int i = 0; i < n; i++)
-        {
-            const double *row = distanceMatrix.getRow(i, buffer);
-            for (int j = 0; j < i; j++)
+            histogram.scale = getScale(histogram.largest);
+            fill(sizes.begin(), sizes.end(), 0);
+            for (int i = 0; i < n; i++)
             {
-                double distance = row[j];
-                if (distance <= threshold)
+                const double *row = distanceMatrix.getRow(i, buffer);
+                for (int j = 0; j < i; j++)
                 {
-                    cursor[getBucket(distance)]++;
+                    double distance = row[j];
+                    if (distance <= threshold)
+                    {
+                        sizes[getBucket(distance, histogram.scale)]++;
+                    }
                 }
             }
         }
-        size_t start = 0;
-        for (size_t &slot : cursor)
-        {
-            size_t size = slot;
-            slot = start;
-            start += size;
-        }
+        return histogram;
+    }
 
-        vector<pair<double, int64_t>> edges(count);
-        for (int i = 0; i < n; i++)
+    // the edges in filtration order, handed to consume one slab at a time; each slab is regenerated by one
+    // pass over the pairs, so a slab limit below the edge count trades passes for memory, and no slab holds
+    // more than the limit
+    template <class Distances, class Consume>
+    static void fillEdges(const Distances &distanceMatrix, double threshold, const EdgeHistogram &histogram,
+                          size_t slabLimit, Consume consume)
+    {
+        vector<EdgeSlab> plans = planSlabs(distanceMatrix, threshold, histogram, max<size_t>(1, slabLimit));
+        size_t largest = 0;
+        for (const EdgeSlab &plan : plans)
         {
-            const double *row = distanceMatrix.getRow(i, buffer);
-            for (int j = 0; j < i; j++)
+            largest = max(largest, plan.size);
+        }
+        // reserved once at the largest slab: growing would hold two buffers at once
+        vector<pair<double, int64_t>> slab;
+        slab.reserve(largest);
+        vector<size_t> cursor(COARSE_BUCKETS);
+        vector<size_t> ends(COARSE_BUCKETS);
+        vector<double> buffer;
+        for (const EdgeSlab &plan : plans)
+        {
+            size_t size = 0;
+            for (size_t b = plan.first; b < plan.last; b++)
             {
-                double distance = row[j];
-                if (distance <= threshold)
+                cursor[b] = size;
+                size += plan.last - plan.first == 1 ? plan.size : histogram.sizes[b];
+                ends[b] = size;
+            }
+            slab.resize(size);
+            forEachPair(distanceMatrix, plan.low_value, getHighest(plan, threshold), buffer,
+                        [&](double distance, int i, int j)
+                        {
+                            int64_t key = Edge::getKey(j, i);
+                            // only a slab that cuts through a run of equal lengths drops pairs here
+                            if ((distance == plan.low_value && key < plan.low_key) ||
+                                (distance == plan.high_value && key >= plan.high_key))
+                            {
+                                return;
+                            }
+                            size_t bucket = getBucket(distance, histogram.scale);
+                            assert(cursor[bucket] < ends[bucket]);
+                            slab[cursor[bucket]++] = {distance, key};
+                        });
+            // the plan's counts and the fill must agree, or a pair is lost or two slabs share one
+            for (size_t b = plan.first; b < plan.last; b++)
+            {
+                assert(cursor[b] == ends[b]);
+            }
+            // after filling, each cursor sits at the end of its bucket, which is where the next begins; the
+            // sort's buffers go before consume runs
+            {
+                vector<size_t> counts;
+                vector<pair<double, int64_t>> spare;
+                for (size_t b = plan.first; b < plan.last; b++)
                 {
-                    edges[cursor[getBucket(distance)]++] = {distance, Edge::getIndex(j, i)};
+                    sortBucket(slab.data() + (b == plan.first ? 0 : cursor[b - 1]), slab.data() + cursor[b], counts,
+                               spare);
                 }
             }
+            consume(slab);
         }
-        // after filling, each cursor sits at the end of its bucket, which is where the next begins
-        for (size_t b = 0; b < buckets; b++)
-        {
-            // pairs order by value, then index, as the filtration does
-            sort(edges.begin() + (b == 0 ? 0 : cursor[b - 1]), edges.begin() + cursor[b]);
-        }
-
-        return mergeEdges(n, std::move(edges), distanceMatrix.births, threshold);
     }
 
     static vector<int> getIntervalVertices(const Interval &interval, const BinomialTable &table, bool death)
@@ -1496,8 +1628,390 @@ public:
     }
 
 private:
+    static constexpr size_t COARSE_BUCKETS = 2048;
+
+    static double getScale(double limit)
+    {
+        double scale = limit > 0.0 ? static_cast<double>(COARSE_BUCKETS) / limit : 0.0;
+        // a subnormal limit would make the scale infinite: one bucket, refined later
+        return isfinite(scale) ? scale : 0.0;
+    }
+
+    static size_t getBucket(double distance, double scale)
+    {
+        // written so that an infinite position, which the search below can reach, maps to the last bucket
+        double position = distance * scale;
+        return position < static_cast<double>(COARSE_BUCKETS) ? static_cast<size_t>(position) : COARSE_BUCKETS - 1;
+    }
+
+    // the least length whose bucket is at least b: buckets grow with the length, so a slab of buckets is a
+    // half-open range of lengths, found once by bisecting the bit patterns of non-negative doubles, which
+    // order as the doubles do
+    static double getLowest(size_t b, double scale)
+    {
+        if (b == 0)
+        {
+            return 0.0;
+        }
+        uint64_t low = 0;
+        uint64_t high = bit_cast<uint64_t>(numeric_limits<double>::infinity());
+        while (low < high)
+        {
+            uint64_t middle = low + (high - low) / 2;
+            if (getBucket(bit_cast<double>(middle), scale) >= b)
+            {
+                high = middle;
+            }
+            else
+            {
+                low = middle + 1;
+            }
+        }
+        return bit_cast<double>(low);
+    }
+
+    // calls visit(distance, i, j), for j < i, on every pair whose length lies in [lowest, highest]; the test
+    // is on keys, so the pairs outside the range cost no square root
+    template <class Distances, class Visit>
+    static void forEachPair(const Distances &distanceMatrix, double lowest, double highest, vector<double> &buffer,
+                            Visit visit)
+    {
+        if (highest < lowest)
+        {
+            return;
+        }
+        // the least key for which atLeast holds, by bisecting the bit patterns of non-negative doubles
+        auto bisect = [](auto atLeast)
+        {
+            uint64_t low = 0;
+            uint64_t high = bit_cast<uint64_t>(numeric_limits<double>::infinity());
+            while (low < high)
+            {
+                uint64_t middle = low + (high - low) / 2;
+                if (atLeast(bit_cast<double>(middle)))
+                {
+                    high = middle;
+                }
+                else
+                {
+                    low = middle + 1;
+                }
+            }
+            return low;
+        };
+        double keyLowest = bit_cast<double>(bisect([&](double key)
+                                                   {
+                                                       return Distances::getValue(key) >= lowest;
+                                                   }));
+        uint64_t above = bisect([&](double key)
+                                {
+                                    return Distances::getValue(key) > highest;
+                                });
+        double keyHighest = Distances::getValue(numeric_limits<double>::infinity()) <= highest
+                                ? numeric_limits<double>::infinity()
+                                : bit_cast<double>(above - 1);
+        int n = distanceMatrix.size();
+        for (int i = 0; i < n; i++)
+        {
+            const double *row = distanceMatrix.getKeyRow(i, buffer);
+            for (int j = 0; j < i; j++)
+            {
+                double key = row[j];
+                if (key >= keyLowest && key <= keyHighest)
+                {
+                    visit(Distances::getValue(key), i, j);
+                }
+            }
+        }
+    }
+
+    // the largest length a slab holds, for the key test
+    static double getHighest(const EdgeSlab &slab, double threshold)
+    {
+        double highest = slab.high_key > 0 ? slab.high_value : nextafter(slab.high_value, -1.0);
+        return min(highest, threshold);
+    }
+
+    // cuts the buckets into slabs of at most limit edges, as even as the limit allows; a bucket larger than
+    // the limit is split on its own
+    template <class Distances>
+    static vector<EdgeSlab> planSlabs(const Distances &distanceMatrix, double threshold,
+                                      const EdgeHistogram &histogram, size_t limit)
+    {
+        const vector<size_t> &sizes = histogram.sizes;
+        size_t slabs = histogram.count == 0 ? 1 : (histogram.count - 1) / limit + 1;
+        size_t target = max<size_t>(1, (histogram.count + slabs - 1) / slabs);
+        vector<EdgeSlab> plans;
+        EdgeSlab open;
+        // empty buckets join a neighbour, and a slab with no edges is never made, as it would cost a pass
+        auto close = [&](size_t end)
+        {
+            if (open.size > 0)
+            {
+                open.last = end;
+                open.high_value = getLowest(end, histogram.scale);
+                plans.push_back(open);
+            }
+            open = EdgeSlab();
+            open.first = end;
+            open.low_value = getLowest(end, histogram.scale);
+        };
+        for (size_t b = 0; b < COARSE_BUCKETS; b++)
+        {
+            if (open.size > 0 && open.size + sizes[b] > limit)
+            {
+                close(b);
+            }
+            if (sizes[b] > limit)
+            {
+                // as few pieces as the limit allows, of even size, so the largest is no bigger than it must be
+                size_t pieces = (sizes[b] - 1) / limit + 1;
+                splitBucket(distanceMatrix, threshold, histogram, b, (sizes[b] + pieces - 1) / pieces, plans);
+                close(b + 1);
+                continue;
+            }
+            open.size += sizes[b];
+            if (open.size >= target)
+            {
+                close(b + 1);
+            }
+        }
+        close(COARSE_BUCKETS);
+        return plans;
+    }
+
+    // a bucket larger than the limit, such as many coincident points make, is split by a radix select on
+    // the lengths, and a run of equal lengths still larger than the limit by one on the keys, which order
+    // it; each level of digits costs one counting pass over the pairs
+    template <class Distances>
+    static void splitBucket(const Distances &distanceMatrix, double threshold, const EdgeHistogram &histogram,
+                            size_t b, size_t limit, vector<EdgeSlab> &plans)
+    {
+        auto add = [&](double lowValue, int64_t lowKey, double highValue, int64_t highKey, size_t size)
+        {
+            // a level of digits can leave small pieces: one joins the previous piece of the bucket when both fit
+            if (!plans.empty() && plans.back().first == b && plans.back().size + size <= limit)
+            {
+                plans.back().high_value = highValue;
+                plans.back().high_key = highKey;
+                plans.back().size += size;
+                return;
+            }
+            EdgeSlab slab;
+            slab.low_value = lowValue;
+            slab.low_key = lowKey;
+            slab.high_value = highValue;
+            slab.high_key = highKey;
+            slab.first = b;
+            slab.last = b + 1;
+            slab.size = size;
+            plans.push_back(slab);
+        };
+        int n = distanceMatrix.size();
+        uint64_t largestKey = static_cast<uint64_t>(Edge::getKey(n - 2, n - 1));
+        vector<double> buffer;
+        // non-negative doubles order as their bit patterns do; adding 0.0 turns -0.0 into 0.0
+        double highest = min({threshold, histogram.largest, nextafter(getLowest(b + 1, histogram.scale), -1.0)});
+        uint64_t low = bit_cast<uint64_t>(getLowest(b, histogram.scale));
+        uint64_t high = bit_cast<uint64_t>(highest + 0.0);
+        splitRange(low, high, histogram.sizes[b], limit,
+                   [&](uint64_t first, uint64_t last, auto record)
+                   {
+                       forEachPair(distanceMatrix, bit_cast<double>(first), bit_cast<double>(last), buffer,
+                                   [&](double distance, int, int)
+                                   {
+                                       record(bit_cast<uint64_t>(distance + 0.0));
+                                   });
+                   },
+                   [&](uint64_t first, uint64_t last, size_t size)
+                   {
+                       if (size <= limit)
+                       {
+                           add(bit_cast<double>(first), 0, bit_cast<double>(last + 1), 0, size);
+                           return;
+                       }
+                       double value = bit_cast<double>(first);
+                       splitRange(0, largestKey, size, limit,
+                                  [&](uint64_t from, uint64_t to, auto record)
+                                  {
+                                      forEachPair(distanceMatrix, value, value, buffer,
+                                                  [&](double, int i, int j)
+                                                  {
+                                                      uint64_t key = static_cast<uint64_t>(Edge::getKey(j, i));
+                                                      if (key >= from && key <= to)
+                                                      {
+                                                          record(key);
+                                                      }
+                                                  });
+                                  },
+                                  [&](uint64_t from, uint64_t to, size_t pieceSize)
+                                  {
+                                      add(value, static_cast<int64_t>(from), value, static_cast<int64_t>(to + 1),
+                                          pieceSize);
+                                  });
+                   });
+    }
+
+    // splits the count pairs whose coordinate lies in [low, high] into consecutive ranges of at most limit
+    // pairs, by a radix select on its bits, 2048 digits a pass: countDigits(first, last, record) calls record
+    // with the coordinate of every pair in [first, last]; emit receives the ranges that hold pairs, in
+    // order, and a single coordinate even when it holds more than the limit
+    template <class Count, class Emit>
+    static void splitRange(uint64_t low, uint64_t high, size_t count, size_t limit, Count countDigits, Emit emit)
+    {
+        if (count <= limit || low == high)
+        {
+            if (count > 0)
+            {
+                emit(low, high, count);
+            }
+            return;
+        }
+        // low and high agree above their highest differing bit, so 11 bits from there give 2048 digits
+        int shift = max(0, bit_width(low ^ high) - 11);
+        uint64_t base = low >> shift;
+        size_t digits = (high >> shift) - base + 1;
+        vector<size_t> counts(digits, 0);
+        // the extremes each digit holds: a child recurses on them alone, and one holding a single coordinate,
+        // a run of equal lengths, needs no further pass
+        vector<uint64_t> lowest(digits, numeric_limits<uint64_t>::max());
+        vector<uint64_t> highest(digits, 0);
+        countDigits(low, high, [&](uint64_t coordinate)
+                    {
+                        size_t digit = (coordinate >> shift) - base;
+                        counts[digit]++;
+                        lowest[digit] = min(lowest[digit], coordinate);
+                        highest[digit] = max(highest[digit], coordinate);
+                    });
+        auto getFirst = [&](size_t digit)
+        {
+            return max(low, (base + digit) << shift);
+        };
+        auto getLast = [&](size_t digit)
+        {
+            return min(high, ((base + digit + 1) << shift) - 1);
+        };
+        size_t start = 0;
+        size_t size = 0;
+        auto flush = [&](size_t end)
+        {
+            if (size > 0)
+            {
+                emit(getFirst(start), getLast(end - 1), size);
+            }
+            start = end;
+            size = 0;
+        };
+        for (size_t digit = 0; digit < counts.size(); digit++)
+        {
+            if (counts[digit] > limit)
+            {
+                flush(digit);
+                splitRange(lowest[digit], highest[digit], counts[digit], limit, countDigits, emit);
+                start = digit + 1;
+                continue;
+            }
+            if (size + counts[digit] > limit)
+            {
+                flush(digit);
+            }
+            size += counts[digit];
+        }
+        flush(counts.size());
+    }
+
+    // pairs order by value, then key, as the filtration does by value, then index; a coarse bucket was
+    // filled in key order, and every step below keeps that order among equal values
+    static void sortBucket(pair<double, int64_t> *first, pair<double, int64_t> *last, vector<size_t> &counts,
+                           vector<pair<double, int64_t>> &spare)
+    {
+        auto byValue = [](const pair<double, int64_t> &a, const pair<double, int64_t> &b)
+        {
+            return a.first < b.first;
+        };
+        size_t size = last - first;
+        if (size <= 32)
+        {
+            insertionSort(first, last, byValue);
+            return;
+        }
+        auto [low, high] = minmax_element(first, last, byValue);
+        double lowest = low->first;
+        double range = high->first - lowest;
+        if (range == 0.0)
+        {
+            // equal lengths, -0.0 and 0.0 included, are already in key order
+            return;
+        }
+        size_t parts = size / 16;
+        double scale = static_cast<double>(parts) / range;
+        // a crowded bucket (lengths far apart around a dense cluster) is sorted whole, so the spare buffer
+        // stays small
+        if (!isfinite(scale) || size > (size_t(1) << 20))
+        {
+            sort(first, last);
+            return;
+        }
+        auto getPart = [&](double value)
+        {
+            return min(parts - 1, static_cast<size_t>((value - lowest) * scale));
+        };
+
+        // a stable counting sort into the spare buffer: the writes are independent, unlike in-place swaps
+        counts.assign(parts + 1, 0);
+        for (auto *item = first; item != last; ++item)
+        {
+            counts[getPart(item->first) + 1]++;
+        }
+        for (size_t p = 1; p <= parts; p++)
+        {
+            counts[p] += counts[p - 1];
+        }
+        spare.resize(size);
+        for (auto *item = first; item != last; ++item)
+        {
+            spare[counts[getPart(item->first)]++] = *item;
+        }
+        // counts[p] is now the end of part p
+        size_t begin = 0;
+        for (size_t p = 0; p < parts; p++)
+        {
+            size_t end = counts[p];
+            if (end - begin > 32)
+            {
+                sort(spare.data() + begin, spare.data() + end);
+            }
+            else
+            {
+                insertionSort(spare.data() + begin, spare.data() + end, byValue);
+            }
+            begin = end;
+        }
+        copy(spare.begin(), spare.begin() + size, first);
+    }
+
+    template <class Less>
+    static void insertionSort(pair<double, int64_t> *first, pair<double, int64_t> *last, Less before)
+    {
+        if (last - first < 2)
+        {
+            return;
+        }
+        for (auto *next = first + 1; next != last; ++next)
+        {
+            auto item = *next;
+            auto *hole = next;
+            while (hole != first && before(item, *(hole - 1)))
+            {
+                *hole = *(hole - 1);
+                --hole;
+            }
+            *hole = item;
+        }
+    }
+
     // idea from: Kruskal (1956), shortest spanning subtree
-    // the edges must already be sorted
+    // the edges must already be sorted, and carry Edge::getKey; the candidates leave with their index
     static H0Result mergeEdges(int numberOfVertices, vector<pair<double, int64_t>> edges,
                                span<const double> births = {},
                                double threshold = numeric_limits<double>::infinity())
@@ -1510,11 +2024,11 @@ private:
         size_t kept = 0;
         for (size_t k = 0; k < edges.size(); k++)
         {
-            Edge edge = Edge::fromIndex(edges[k].second, edges[k].first);
+            Edge edge = Edge::fromKey(edges[k].second, edges[k].first);
             int birth = dsu.unite(edge.u, edge.v);
             if (birth == -1)
             {
-                edges[kept++] = edges[k];
+                edges[kept++] = {edge.value, edge.index};
             }
             else
             {
@@ -2276,11 +2790,12 @@ private:
 // idea from: Bauer, Matuszewski, Vejdemo-Johansson (2024): with the edges that come
 // strictly before the new one as a graph, a triangle has the new edge as its youngest edge exactly when
 // both other edges are in it, so no distances are read at all
+// the edges arrive one at a time in filtration order, tree edges through addTree and the others through
+// addBirth, so a caller can stream them without ever holding the edge list
 class ActiveH1
 {
 public:
-    ActiveH1(int n, const vector<pair<double, int64_t>> &births, const vector<H0Merge> &merges)
-        : births(births), merges(merges)
+    explicit ActiveH1(int n)
     {
         this->n = n;
         words = (n + 63) / 64;
@@ -2290,35 +2805,48 @@ public:
         seeds.resize(n);
     }
 
-    void run(vector<Interval> &intervals)
+    // tree edges never start a cycle, but they are sides of triangles
+    void addTree(int u, int v)
     {
-        for (int x = 0; x < static_cast<int>(births.size()); x++)
-        {
-            auto [value, index] = births[x];
-            Edge edge = Edge::fromIndex(index, value);
-            addTreeEdges(births[x]);
-            enumerate(x, edge.u, edge.v, value, intervals);
-            connect(edge.u, edge.v);
-        }
+        connect(u, v);
+    }
 
+    void addBirth(double value, int u, int v, vector<Interval> &intervals)
+    {
+        if (next_rank == numeric_limits<int>::max())
+        {
+            throw length_error("too many edges");
+        }
+        int x = next_rank++;
+        current_record = {value, Edge::getKey(u, v)};
+        enumerate(x, u, v, value, intervals);
+        connect(u, v);
+    }
+
+    void finish(vector<Interval> &intervals)
+    {
         // what is still referenced by some set is alive
         inverse.forEachKey([&](int64_t y)
                            {
-                               intervals.emplace_back(1, births[y].first, numeric_limits<double>::infinity(),
-                                                      -1, -1, births[y].second, -1);
+                               auto [value, key] = *records.find(y);
+                               Edge edge = Edge::fromKey(key, value);
+                               intervals.emplace_back(1, value, numeric_limits<double>::infinity(), -1, -1, edge.index,
+                                                      -1);
                            });
     }
 
 private:
-    const vector<pair<double, int64_t>> &births;
-    const vector<H0Merge> &merges;
     int n;
     int words;
     // adjacency of every edge before the current one in (value, index) order, one bit per pair
     vector<uint64_t> before;
-    size_t next_merge = 0;
+    int next_rank = 0;
     // only live sets are stored: a dense slot per birth would cost more than the edges themselves
     KeySets R;
+    // (value, key) of each birth while it owns a set: a class stays in its own set until it dies, since a
+    // set holds only ranks at or below its owner, so no other birth is ever read
+    PivotMap<pair<double, int64_t>> records;
+    pair<double, int64_t> current_record;
     InverseSets inverse;
     // active births by endpoint: (rank, other endpoint)
     vector<vector<pair<int, int>>> by_vertex;
@@ -2338,17 +2866,6 @@ private:
     {
         before[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
         before[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
-    }
-
-    // tree edges never start a cycle, but they are sides of triangles
-    void addTreeEdges(const pair<double, int64_t> &edge)
-    {
-        while (next_merge < merges.size() &&
-               pair(merges[next_merge].edge.value, merges[next_merge].edge.index) < edge)
-        {
-            connect(merges[next_merge].edge.u, merges[next_merge].edge.v);
-            next_merge++;
-        }
     }
 
     static int64_t getTriangle(int u, int v, int w)
@@ -2396,6 +2913,7 @@ private:
             {
                 R.assign(x, {x});
                 inverse.add(x, x, R);
+                records.emplace(x, current_record);
                 fresh = false;
             }
         };
@@ -2471,6 +2989,8 @@ private:
     void resolve(double value, int64_t triangle, vector<Interval> &intervals)
     {
         int64_t j = bar.back();
+        // copied first: j's own set may empty below, and its record goes with it
+        auto [birth, key] = *records.find(j);
         inverse.collect(j, touched, R);
         for (int64_t z : touched)
         {
@@ -2498,19 +3018,21 @@ private:
                 {
                     unregister(z);
                 }
+                records.erase(z);
             }
         }
         inverse.erase(j);
 
-        if (births[j].first != value)
+        if (birth != value)
         {
-            intervals.emplace_back(1, births[j].first, value, -1, -1, births[j].second, triangle);
+            intervals.emplace_back(1, birth, value, -1, -1, Edge::fromKey(key, birth).index, triangle);
         }
     }
 
     void unregister(int64_t rank)
     {
-        Edge edge = Edge::fromIndex(births[rank].second, births[rank].first);
+        auto [value, key] = *records.find(rank);
+        Edge edge = Edge::fromKey(key, value);
         for (int a : {edge.u, edge.v})
         {
             auto &list = by_vertex[a];
@@ -3429,6 +3951,12 @@ class Coboundary
 {
     // 128 MB of adjacency bits covers about 32,000 vertices
     static constexpr size_t ACTIVE_BITSET_BYTES = size_t(128) << 20;
+    // the most edges one slab of a streamed h1 pass holds, 16 bytes each
+#if defined(HOMOLOGY_SLAB_EDGES)
+    static constexpr size_t SLAB_EDGES = HOMOLOGY_SLAB_EDGES;
+#else
+    static constexpr size_t SLAB_EDGES = size_t(1) << 24;
+#endif
     using Entry = pair<double, int64_t>;
     using Heap = priority_queue<Entry, vector<Entry>, greater<Entry>>;
 
@@ -3438,7 +3966,15 @@ public:
     {
         auto start = Clock::now();
         threshold = vietorisRips::getThreshold(distanceMatrix, options);
-        auto h0 = Persistence::getH0(distanceMatrix, threshold);
+        auto histogram = Persistence::countEdges(distanceMatrix, threshold);
+        if (canStream(distanceMatrix, options, cycles, histogram))
+        {
+            return streamActive(distanceMatrix, threshold, histogram, start, filtrationTime, cycles, [&]()
+                                {
+                                    distanceMatrix = DistanceMatrix(0);
+                                });
+        }
+        auto h0 = Persistence::getH0(distanceMatrix, threshold, histogram);
         if (int pass = getActivePass(distanceMatrix.size(), options, cycles, h0))
         {
             // the active passes read only the sorted edges, so the distances can go
@@ -3481,7 +4017,14 @@ public:
             threshold = distances.getRadius();
             cout << "Enclosing radius " << threshold << endl;
         }
-        auto h0 = Persistence::getH0(distances, threshold);
+        auto histogram = Persistence::countEdges(distances, threshold);
+        if (canStream(distances, options, cycles, histogram))
+        {
+            return streamActive(distances, threshold, histogram, start, filtrationTime, cycles, []()
+                                {
+                                });
+        }
+        auto h0 = Persistence::getH0(distances, threshold, histogram);
         if (int pass = getActivePass(distances.size(), options, cycles, h0))
         {
             return runActive(pass, distances.size(), std::move(h0), start, filtrationTime, cycles);
@@ -3587,6 +4130,78 @@ private:
         return lastDim;
     }
 
+    // an h1-only homology pass that can take its edges as a stream, so the edge list need not exist
+    template <class Distances>
+    static bool canStream(const Distances &distances, const Options &options, vector<Cycle> *cycles,
+                          const EdgeHistogram &histogram)
+    {
+        int n = distances.size();
+        return getActiveDim(n, options, cycles) == 1 && getBitsetBytes(n, 1) <= 4 * sizeof(Entry) * histogram.count &&
+               histogram.count < static_cast<size_t>(numeric_limits<int>::max());
+    }
+
+    // Kruskal's loop and the h1 pass run together over the sorted edges, one slab at a time, holding a
+    // record only for each birth that owns a set
+    // release is called once the last slab is consumed, so an owned matrix can go before the output grows
+    template <class Distances, class Release>
+    static vector<Interval> streamActive(const Distances &distances, double threshold, const EdgeHistogram &histogram,
+                                         Clock::time_point start, double &filtrationTime, vector<Cycle> *cycles,
+                                         Release release)
+    {
+        if (cycles)
+        {
+            cycles->clear();
+        }
+        cout << "Filtration done, took " << histogram.count << " edges" << endl;
+        int n = distances.size();
+        vector<double> births = distances.births;
+        vector<Interval> intervals;
+        vector<Interval> h0;
+        {
+            DisjointSet dsu(n, births);
+            vector<bool> killed(n, false);
+            ActiveH1 pass(n);
+            // building and sorting the slabs is the filtration, Kruskal's loop and the h1 pass the reduction
+            double consuming = 0.0;
+            Persistence::fillEdges(distances, threshold, histogram, SLAB_EDGES,
+                                   [&](vector<pair<double, int64_t>> &slab)
+                                   {
+                                       auto started = Clock::now();
+                                       for (auto [value, key] : slab)
+                                       {
+                                           Edge edge = Edge::fromKey(key, value);
+                                           int birth = dsu.unite(edge.u, edge.v);
+                                           if (birth == -1)
+                                           {
+                                               pass.addBirth(value, edge.u, edge.v, intervals);
+                                               continue;
+                                           }
+                                           killed[birth] = true;
+                                           double time = births.empty() ? 0.0 : births[birth];
+                                           h0.emplace_back(0, time, value, birth, -1, birth, edge.index);
+                                           pass.addTree(edge.u, edge.v);
+                                       }
+                                       consuming += Milliseconds(Clock::now() - started).count();
+                                   });
+            filtrationTime = Milliseconds(Clock::now() - start).count() - consuming;
+            release();
+            for (int i = 0; i < n; i++)
+            {
+                double time = births.empty() ? 0.0 : births[i];
+                if (!killed[i] && time <= threshold)
+                {
+                    h0.emplace_back(0, time, numeric_limits<double>::infinity(), i, -1, i, -1);
+                }
+            }
+            pass.finish(intervals);
+        }
+        // h0 bars first, as the other passes give them; the h1 bars can be many, so the few h0 bars move
+        size_t cycleCount = intervals.size();
+        intervals.insert(intervals.end(), h0.begin(), h0.end());
+        rotate(intervals.begin(), intervals.begin() + cycleCount, intervals.end());
+        return intervals;
+    }
+
     static vector<Interval> runActive(int pass, int n, H0Result h0, Clock::time_point start,
                                       double &filtrationTime, vector<Cycle> *cycles,
                                       SparseTimings *timings = nullptr)
@@ -3609,8 +4224,20 @@ private:
         };
         if (pass == 1)
         {
-            ActiveH1 h1(n, h0.candidates, h0.merges);
-            h1.run(intervals);
+            ActiveH1 h1(n);
+            size_t next = 0;
+            for (auto [value, index] : h0.candidates)
+            {
+                while (next < h0.merges.size() &&
+                       pair(h0.merges[next].edge.value, h0.merges[next].edge.index) < pair(value, index))
+                {
+                    h1.addTree(h0.merges[next].edge.u, h0.merges[next].edge.v);
+                    next++;
+                }
+                Edge edge = Edge::fromIndex(index, value);
+                h1.addBirth(value, edge.u, edge.v, intervals);
+            }
+            h1.finish(intervals);
             record();
         }
         else if (pass == 2)
