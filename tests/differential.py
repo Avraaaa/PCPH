@@ -1,7 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Differential test: the cohomology engine against the boundary oracle and Ripser.
+"""Differential test: the cohomology engine against the boundary oracle and Ripser, after
+build/test_slabs.exe checks the h1 slabs against a plain sort.
 
 Usage: uv run tests/differential.py [cases] [seed]   (after uv run bench/build.py)
 Runs in a temporary directory. Integer distances keep the comparison with Ripser's
@@ -71,7 +72,9 @@ def makeCase(rng):
     kind = rng.choice(['points', 'distance', 'distance'])
     if kind == 'points':
         dim = rng.randint(1, 4)
-        rows = [[rng.randint(0, 6) for _ in range(dim)] for _ in range(n)]
+        # a small span puts many points on top of each other: long runs of equal lengths, zero included
+        span = rng.choice([1, 6, 6])
+        rows = [[rng.randint(0, span) for _ in range(dim)] for _ in range(n)]
         text = '\n'.join(' '.join(map(str, r)) for r in rows) + '\n'
     else:
         top = rng.choice([3, 10, 1000])
@@ -91,6 +94,8 @@ def main():
     rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
     failures = 0
     checkedRipser = 0
+    # the slab plan first: a lost or repeated edge there shows as a wrong bar only on rare inputs
+    print(run([os.path.join(BUILD, 'test_slabs.exe')], ROOT).strip())
     with tempfile.TemporaryDirectory() as work:
         for case in range(cases):
             text, options, weights, kind, maxDim = makeCase(rng)
