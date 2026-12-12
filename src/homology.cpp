@@ -607,6 +607,29 @@ public:
         return sqrt(key);
     }
 
+    size_t getDimension() const
+    {
+        return dimension;
+    }
+
+    // the values of one coordinate, by vertex
+    const double *getAxis(size_t k) const
+    {
+        return &coords[k * number_of_vertices];
+    }
+
+    // one step of a squared length; every path that computes or bounds a key uses it, so all see the same bits
+    static double addSquare(double sum, double diff)
+    {
+        // fused or not by the code rather than by the compiler, which may choose differently in each inlined
+        // copy: the count and fill passes over the edges must see the same bits
+#if defined(__FP_FAST_FMA)
+        return fma(diff, diff, sum);
+#else
+        return sum + diff * diff;
+#endif
+    }
+
 private:
     int number_of_vertices;
     size_t dimension;
@@ -621,15 +644,368 @@ private:
             double own = values[i];
             for (int j = 0; j < i; j++)
             {
-                double diff = values[j] - own;
-                // fused or not by the code rather than by the compiler, which may choose differently in each
-                // inlined copy: the count and fill passes over the edges must see the same bits
-#if defined(__FP_FAST_FMA)
-                row[j] = fma(diff, diff, row[j]);
-#else
-                row[j] += diff * diff;
-#endif
+                row[j] = addSquare(row[j], values[j] - own);
             }
+        }
+    }
+};
+
+// idea from: Bentley, fixed-radius near neighbours (1975), cells of points; Wang, Yu, Gu, Shun, MemoGFK (2021),
+// skipping the cell pairs whose distance bounds miss a band of lengths
+// the points of a cloud of at most three coordinates, sorted into cells, so that a pass over the pairs whose
+// key lies in a range skips the cell offsets that cannot hold one; the bounds are on the computed keys, so
+// the pass visits exactly the pairs a scan of every row would
+class PointGrid
+{
+public:
+    static constexpr size_t MAX_DIMENSION = 3;
+    // the bound tables cost the square of the cells on an axis
+    static constexpr int MAX_SIDE = 1024;
+    // the checked builds stream small inputs through many slabs; they take the grid on every slab, in cells
+    // small enough to be many
+#if defined(HOMOLOGY_SLAB_EDGES)
+    static constexpr int CELL_POINTS = 2;
+    static constexpr int MIN_POINTS = 2;
+    static constexpr double MAX_SHARE = 1.0;
+#else
+    // measured on cube 32,000: 2 points a cell fill in 17.8 s, 4 in 15.3, 16 in 13.7, 128 in
+    // 16.7; fewer cells mean longer runs of points for the scan, more mean fewer pairs outside the range
+    static constexpr int CELL_POINTS = 16;
+    static constexpr int MIN_POINTS = 64 * CELL_POINTS;
+    // a candidate costs the grid's scan about twice what a pair costs the row scan, so above this share of the
+    // pairs a slab reads every row instead
+    static constexpr double MAX_SHARE = 0.5;
+#endif
+
+    // a grid only pays when the cells are many and the dimension low
+    static bool isUseful(const PointDistances &distances)
+    {
+        size_t dimension = distances.getDimension();
+        return dimension >= 1 && dimension <= MAX_DIMENSION && distances.size() >= MIN_POINTS;
+    }
+
+    // at most what a grid of the points holds: their coordinates and numbers in cell order, a row of keys and
+    // hits, the cell of each point and two arrays of cell starts while it is built, the bound tables, and the
+    // offset runs of one slab, fewer than four per cell; the cells are at most 2^3 times the target (below)
+    static size_t getBytes(const PointDistances &distances)
+    {
+        if (!isUseful(distances))
+        {
+            return 0;
+        }
+        size_t n = distances.size();
+        size_t cells = (1 << MAX_DIMENSION) * max<size_t>(1, n / CELL_POINTS);
+        return n * (distances.getDimension() * sizeof(double) + sizeof(int) + sizeof(double) + 2 * sizeof(int)) +
+               (cells + 1) * 2 * sizeof(int) + MAX_DIMENSION * MAX_SIDE * 4 * sizeof(double) +
+               4 * cells * sizeof(array<int, 4>);
+    }
+
+    explicit PointGrid(const PointDistances &distances, int cellPoints = CELL_POINTS)
+    {
+        number_of_vertices = distances.size();
+        dimension = distances.getDimension();
+        int n = number_of_vertices;
+        array<double, MAX_DIMENSION> lowest = {};
+        array<double, MAX_DIMENSION> extent = {};
+        for (size_t k = 0; k < dimension && n > 0; k++)
+        {
+            auto [low, high] = minmax_element(distances.getAxis(k), distances.getAxis(k) + n);
+            lowest[k] = *low;
+            extent[k] = *high - *low;
+        }
+        // cubic cells of about cellPoints points each, over the axes at least one cell wide: a narrower axis would
+        // multiply the cells without spreading the points, so it gets one cell and the side is found again
+        // without it; each wide axis then has at most twice its share of cells, so the cells are at most 2^3
+        // times the target; logarithms keep the volume of far-apart scales finite
+        double cells = max(1.0, static_cast<double>(n) / cellPoints);
+        array<bool, MAX_DIMENSION> wide = {};
+        for (size_t k = 0; k < dimension; k++)
+        {
+            wide[k] = extent[k] > 0.0 && isfinite(extent[k]);
+        }
+        double side = 0.0;
+        for (bool narrowed = true; narrowed;)
+        {
+            narrowed = false;
+            double logVolume = 0.0;
+            int spread = 0;
+            for (size_t k = 0; k < dimension; k++)
+            {
+                if (wide[k])
+                {
+                    logVolume += log(extent[k]);
+                    spread++;
+                }
+            }
+            side = spread > 0 ? exp((logVolume - log(cells)) / spread) : 0.0;
+            for (size_t k = 0; k < dimension; k++)
+            {
+                if (wide[k] && !(side > 0.0 && isfinite(side) && extent[k] >= side))
+                {
+                    wide[k] = false;
+                    narrowed = true;
+                }
+            }
+        }
+        array<double, MAX_DIMENSION> scale = {};
+        sides.fill(1);
+        for (size_t k = 0; k < dimension; k++)
+        {
+            if (wide[k])
+            {
+                sides[k] = static_cast<int>(clamp(ceil(extent[k] / side), 1.0, 1.0 * MAX_SIDE));
+                scale[k] = sides[k] / extent[k];
+                // a tiny extent can make the scale infinite, and 0 times it undefined: one cell instead
+                if (!isfinite(scale[k]))
+                {
+                    sides[k] = 1;
+                    scale[k] = 0.0;
+                }
+            }
+        }
+        // cells in row order, the last axis fastest, so a run of cells along it is a run of points
+        size_t count = static_cast<size_t>(sides[0]) * sides[1] * sides[2];
+        vector<int> cellOf(n);
+        starts.assign(count + 1, 0);
+        for (int v = 0; v < n; v++)
+        {
+            array<int, MAX_DIMENSION> at = {};
+            for (size_t k = 0; k < dimension; k++)
+            {
+                // never decreases as the coordinate grows: every step rounds monotonically
+                at[k] = min(sides[k] - 1, static_cast<int>((distances.getAxis(k)[v] - lowest[k]) * scale[k]));
+            }
+            cellOf[v] = (at[0] * sides[1] + at[1]) * sides[2] + at[2];
+            starts[cellOf[v] + 1]++;
+        }
+        for (size_t c = 0; c < count; c++)
+        {
+            starts[c + 1] += starts[c];
+        }
+        vertices.resize(n);
+        {
+            vector<int> next(starts.begin(), starts.end() - 1);
+            for (int v = 0; v < n; v++)
+            {
+                vertices[next[cellOf[v]]++] = v;
+            }
+        }
+        coords.resize(static_cast<size_t>(n) * dimension);
+        for (size_t k = 0; k < dimension; k++)
+        {
+            const double *axis = distances.getAxis(k);
+            for (int p = 0; p < n; p++)
+            {
+                coords[k * n + p] = axis[vertices[p]];
+            }
+        }
+        // per axis and per distance d between slices, the least and greatest computed difference of a pair of
+        // points d slices apart: the slices are ordered, and rounding never reverses an order, so these bound
+        // the difference the key computes for every such pair
+        for (size_t k = 0; k < MAX_DIMENSION; k++)
+        {
+            int slices = sides[k];
+            vector<double> low(slices, numeric_limits<double>::infinity());
+            vector<double> high(slices, -numeric_limits<double>::infinity());
+            if (k < dimension)
+            {
+                for (size_t c = 0; c < count; c++)
+                {
+                    int slice = getSlice(c, k);
+                    for (int p = starts[c]; p < starts[c + 1]; p++)
+                    {
+                        low[slice] = min(low[slice], coords[k * n + p]);
+                        high[slice] = max(high[slice], coords[k * n + p]);
+                    }
+                }
+            }
+            else
+            {
+                low[0] = 0.0;
+                high[0] = 0.0;
+            }
+            gaps[k].assign(slices, numeric_limits<double>::infinity());
+            spans[k].assign(slices, 0.0);
+            for (int d = 0; d < slices; d++)
+            {
+                for (int c = 0; c + d < slices; c++)
+                {
+                    if (low[c] <= high[c] && low[c + d] <= high[c + d])
+                    {
+                        gaps[k][d] = min(gaps[k][d], d == 0 ? 0.0 : max(0.0, low[c + d] - high[c]));
+                        spans[k][d] = max(spans[k][d], high[c + d] - low[c]);
+                    }
+                }
+            }
+        }
+        keys.resize(n);
+        hits.resize(n);
+    }
+
+    // about the share of all pairs that forEachPair would read for this range, from the cell pairs at each
+    // offset as if every cell held as many points
+    double getShare(double keyLowest, double keyHighest) const
+    {
+        double cells = static_cast<double>(sides[0]) * sides[1] * sides[2];
+        double read = meets(0, 0, 0, keyLowest, keyHighest) ? cells / 2 : 0.0;
+        for (const auto &[dx, dy, from, to] : getRuns(keyLowest, keyHighest))
+        {
+            for (int dz = from; dz <= to; dz++)
+            {
+                read += static_cast<double>(sides[0] - dx) * (sides[1] - abs(dy)) * (sides[2] - abs(dz));
+            }
+        }
+        return read / (cells * cells / 2);
+    }
+
+    // calls visit(key, i, j), for j < i, on every pair whose key lies in [keyLowest, keyHighest], in no
+    // particular order
+    template <class Visit>
+    void forEachPair(double keyLowest, double keyHighest, Visit visit)
+    {
+        if (keyHighest < keyLowest)
+        {
+            return;
+        }
+        vector<array<int, 4>> runs = getRuns(keyLowest, keyHighest);
+        bool within = meets(0, 0, 0, keyLowest, keyHighest);
+        for (int ax = 0; ax < sides[0]; ax++)
+        {
+            for (int ay = 0; ay < sides[1]; ay++)
+            {
+                for (int az = 0; az < sides[2]; az++)
+                {
+                    int cell = (ax * sides[1] + ay) * sides[2] + az;
+                    int first = starts[cell];
+                    int last = starts[cell + 1];
+                    if (first == last)
+                    {
+                        continue;
+                    }
+                    if (within)
+                    {
+                        for (int p = first; p + 1 < last; p++)
+                        {
+                            scan(p, p + 1, last, keyLowest, keyHighest, visit);
+                        }
+                    }
+                    for (const auto &[dx, dy, from, to] : runs)
+                    {
+                        int bx = ax + dx;
+                        int by = ay + dy;
+                        int bz = max(az + from, 0);
+                        int ez = min(az + to, sides[2] - 1);
+                        if (bx >= sides[0] || by < 0 || by >= sides[1] || bz > ez)
+                        {
+                            continue;
+                        }
+                        int row = (bx * sides[1] + by) * sides[2];
+                        int begin = starts[row + bz];
+                        int end = starts[row + ez + 1];
+                        for (int p = first; p < last && begin < end; p++)
+                        {
+                            scan(p, begin, end, keyLowest, keyHighest, visit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+private:
+    int number_of_vertices;
+    size_t dimension;
+    array<int, MAX_DIMENSION> sides;
+    // coordinates in cell order, one array per axis, and the vertex each point was
+    vector<double> coords;
+    vector<int> vertices;
+    vector<int> starts;
+    array<vector<double>, MAX_DIMENSION> gaps;
+    array<vector<double>, MAX_DIMENSION> spans;
+    vector<double> keys;
+    vector<int> hits;
+
+    // whether a cell offset's bounds on the key meet the range
+    bool meets(int dx, int dy, int dz, double keyLowest, double keyHighest) const
+    {
+        const int offset[MAX_DIMENSION] = {abs(dx), abs(dy), abs(dz)};
+        double least = 0.0;
+        double most = 0.0;
+        for (size_t k = 0; k < dimension; k++)
+        {
+            least = PointDistances::addSquare(least, gaps[k][offset[k]]);
+            most = PointDistances::addSquare(most, spans[k][offset[k]]);
+        }
+        return least <= keyHighest && most >= keyLowest;
+    }
+
+    // the offsets between distinct cells that meet the range, one half of them so each pair of cells comes
+    // once: for each offset on the first two axes, the runs of offsets on the last
+    vector<array<int, 4>> getRuns(double keyLowest, double keyHighest) const
+    {
+        vector<array<int, 4>> runs;
+        for (int dx = 0; dx < sides[0]; dx++)
+        {
+            for (int dy = dx == 0 ? 0 : 1 - sides[1]; dy < sides[1]; dy++)
+            {
+                int dz = dx == 0 && dy == 0 ? 1 : 1 - sides[2];
+                while (dz < sides[2])
+                {
+                    if (!meets(dx, dy, dz, keyLowest, keyHighest))
+                    {
+                        dz++;
+                        continue;
+                    }
+                    int first = dz;
+                    while (dz < sides[2] && meets(dx, dy, dz, keyLowest, keyHighest))
+                    {
+                        dz++;
+                    }
+                    runs.push_back({dx, dy, first, dz - 1});
+                }
+            }
+        }
+        return runs;
+    }
+
+    int getSlice(size_t cell, size_t k) const
+    {
+        int c = static_cast<int>(cell);
+        int z = c % sides[2];
+        int y = c / sides[2] % sides[1];
+        int x = c / sides[2] / sides[1];
+        return k == 0 ? x : (k == 1 ? y : z);
+    }
+
+    // the keys from point p to the points [begin, end), as a row scan computes them: the sign of a difference
+    // does not change its square, and the axes add in the same order
+    template <class Visit>
+    void scan(int p, int begin, int end, double keyLowest, double keyHighest, Visit &visit)
+    {
+        int n = number_of_vertices;
+        int size = end - begin;
+        double *row = keys.data();
+        fill_n(row, size, 0.0);
+        for (size_t k = 0; k < dimension; k++)
+        {
+            const double *values = &coords[k * n + begin];
+            double own = coords[k * n + p];
+            for (int q = 0; q < size; q++)
+            {
+                row[q] = PointDistances::addSquare(row[q], values[q] - own);
+            }
+        }
+        int count = 0;
+        for (int q = 0; q < size; q++)
+        {
+            hits[count] = q;
+            count += static_cast<int>(row[q] >= keyLowest) & static_cast<int>(row[q] <= keyHighest);
+        }
+        int own = vertices[p];
+        for (int h = 0; h < count; h++)
+        {
+            int other = vertices[begin + hits[h]];
+            visit(row[hits[h]], max(own, other), min(own, other));
         }
     }
 };
@@ -1494,6 +1870,18 @@ public:
         {
             largest = max(largest, plan.size);
         }
+        // a point cloud filled in several slabs reads, for each, only the cells that can hold its lengths; the
+        // grid is built first, so its temporary arrays are gone before the slab is reserved
+        optional<PointGrid> grid;
+        if constexpr (is_same_v<Distances, PointDistances>)
+        {
+#if !defined(HOMOLOGY_NO_GRID)
+            if (plans.size() > 1 && PointGrid::isUseful(distanceMatrix))
+            {
+                grid.emplace(distanceMatrix);
+            }
+#endif
+        }
         // reserved once at the largest slab: growing would hold two buffers at once
         vector<pair<double, int64_t>> slab;
         slab.reserve(largest);
@@ -1510,20 +1898,32 @@ public:
                 ends[b] = size;
             }
             slab.resize(size);
-            forEachPair(distanceMatrix, plan.low_value, getHighest(plan, threshold), buffer,
-                        [&](double distance, int i, int j)
-                        {
-                            int64_t key = Edge::getKey(j, i);
-                            // only a slab that cuts through a run of equal lengths drops pairs here
-                            if ((distance == plan.low_value && key < plan.low_key) ||
-                                (distance == plan.high_value && key >= plan.high_key))
-                            {
-                                return;
-                            }
-                            size_t bucket = getBucket(distance, histogram.scale);
-                            assert(cursor[bucket] < ends[bucket]);
-                            slab[cursor[bucket]++] = {distance, key};
-                        });
+            auto add = [&](double distance, int i, int j)
+            {
+                int64_t key = Edge::getKey(j, i);
+                // only a slab that cuts through a run of equal lengths drops pairs here
+                if ((distance == plan.low_value && key < plan.low_key) ||
+                    (distance == plan.high_value && key >= plan.high_key))
+                {
+                    return;
+                }
+                size_t bucket = getBucket(distance, histogram.scale);
+                assert(cursor[bucket] < ends[bucket]);
+                slab[cursor[bucket]++] = {distance, key};
+            };
+            double highest = getHighest(plan, threshold);
+            auto [keyLowest, keyHighest] = getKeyRange<Distances>(plan.low_value, max(plan.low_value, highest));
+            if (grid && plan.low_value <= highest && grid->getShare(keyLowest, keyHighest) <= PointGrid::MAX_SHARE)
+            {
+                grid->forEachPair(keyLowest, keyHighest, [&](double key, int i, int j)
+                                  {
+                                      add(Distances::getValue(key), i, j);
+                                  });
+            }
+            else
+            {
+                forEachPair(distanceMatrix, plan.low_value, highest, buffer, add);
+            }
             // the plan's counts and the fill must agree, or a pair is lost or two slabs share one
             for (size_t b = plan.first; b < plan.last; b++)
             {
@@ -1699,6 +2099,33 @@ private:
         {
             return;
         }
+        auto [keyLowest, keyHighest] = getKeyRange<Distances>(lowest, highest);
+        int n = distanceMatrix.size();
+        vector<int> hits(n);
+        for (int i = 0; i < n; i++)
+        {
+            const double *row = distanceMatrix.getKeyRow(i, buffer);
+            // a range splits the pairs of a row at random, so a branch on it mispredicts; the positions are
+            // collected without one, in the same order, and only the pairs inside are visited
+            int count = 0;
+            for (int j = 0; j < i; j++)
+            {
+                double key = row[j];
+                hits[count] = j;
+                count += static_cast<int>(key >= keyLowest) & static_cast<int>(key <= keyHighest);
+            }
+            for (int k = 0; k < count; k++)
+            {
+                int j = hits[k];
+                visit(Distances::getValue(row[j]), i, j);
+            }
+        }
+    }
+
+    // the keys whose lengths lie in [lowest, highest], as a closed range
+    template <class Distances>
+    static pair<double, double> getKeyRange(double lowest, double highest)
+    {
         // the least key for which atLeast holds, by bisecting the bit patterns of non-negative doubles
         auto bisect = [](auto atLeast)
         {
@@ -1729,26 +2156,7 @@ private:
         double keyHighest = Distances::getValue(numeric_limits<double>::infinity()) <= highest
                                 ? numeric_limits<double>::infinity()
                                 : bit_cast<double>(above - 1);
-        int n = distanceMatrix.size();
-        vector<int> hits(n);
-        for (int i = 0; i < n; i++)
-        {
-            const double *row = distanceMatrix.getKeyRow(i, buffer);
-            // a range splits the pairs of a row at random, so a branch on it mispredicts; the positions are
-            // collected without one, in the same order, and only the pairs inside are visited
-            int count = 0;
-            for (int j = 0; j < i; j++)
-            {
-                double key = row[j];
-                hits[count] = j;
-                count += static_cast<int>(key >= keyLowest) & static_cast<int>(key <= keyHighest);
-            }
-            for (int k = 0; k < count; k++)
-            {
-                int j = hits[k];
-                visit(Distances::getValue(row[j]), i, j);
-            }
-        }
+        return {keyLowest, keyHighest};
     }
 
     // the largest length a slab holds, for the key test
@@ -1946,8 +2354,9 @@ private:
         flush(counts.size());
     }
 
-    // pairs order by value, then key, as the filtration does by value, then index; a coarse bucket was
-    // filled in key order, and every step below keeps that order among equal values
+public:
+    // pairs order by value, then key, as the filtration does by value, then index, whatever order they arrive
+    // in: a spatial generator need not visit them by key; -0.0 and 0.0 compare equal, so their keys decide
     static void sortBucket(pair<double, int64_t> *first, pair<double, int64_t> *last, vector<size_t> &counts,
                            vector<pair<double, int64_t>> &spare)
     {
@@ -1955,10 +2364,19 @@ private:
         {
             return a.first < b.first;
         };
+        auto byKey = [](const pair<double, int64_t> &a, const pair<double, int64_t> &b)
+        {
+            return a.second < b.second;
+        };
+        // written out: pair's own operator goes through a three-way comparison of the doubles, which costs more
+        auto byPair = [](const pair<double, int64_t> &a, const pair<double, int64_t> &b)
+        {
+            return a.first < b.first || (a.first == b.first && a.second < b.second);
+        };
         size_t size = last - first;
         if (size <= 32)
         {
-            insertionSort(first, last, byValue);
+            insertionSort(first, last, byPair);
             return;
         }
         auto [low, high] = minmax_element(first, last, byValue);
@@ -1966,7 +2384,11 @@ private:
         double range = high->first - lowest;
         if (range == 0.0)
         {
-            // equal lengths, -0.0 and 0.0 included, are already in key order
+            // equal lengths, -0.0 and 0.0 included: a scan by key leaves them in order, so check before sorting
+            if (!is_sorted(first, last, byKey))
+            {
+                sort(first, last, byKey);
+            }
             return;
         }
         size_t parts = size / 16;
@@ -2018,13 +2440,14 @@ private:
             }
             else
             {
-                insertionSort(spare.data() + begin, spare.data() + end, byValue);
+                insertionSort(spare.data() + begin, spare.data() + end, byPair);
             }
             begin = end;
         }
         copy(spare.begin(), spare.begin() + size, first);
     }
 
+private:
     template <class Less>
     static void insertionSort(pair<double, int64_t> *first, pair<double, int64_t> *last, Less before)
     {
@@ -4303,8 +4726,9 @@ public:
         auto histogram = Persistence::countEdges(distanceMatrix, threshold);
         if (canStream(distanceMatrix, options, cycles, histogram))
         {
-            return streamActive(distanceMatrix, threshold, histogram, getSlabLimit(distanceMatrix, 0, options), start,
-                                filtrationTime, cycles, [&]()
+            return streamActive(distanceMatrix, threshold, histogram,
+                                getSlabLimit(distanceMatrix, 0, histogram.count, options), start, filtrationTime, cycles,
+                                [&]()
                                 {
                                     distanceMatrix = DistanceMatrix(0);
                                 });
@@ -4357,7 +4781,7 @@ public:
         if (canStream(distances, options, cycles, histogram))
         {
             return streamActive(distances, threshold, histogram,
-                                getSlabLimit(distances, getPointBytes(points), options), start, filtrationTime,
+                                getSlabLimit(distances, getPointBytes(points), histogram.count, options), start, filtrationTime,
                                 cycles, []()
                                 {
                                 });
@@ -4485,7 +4909,7 @@ private:
     // what the caller keeps alive beside it), the plane, the sort's spare buffer and the per-vertex arrays are
     // paid for; the live h1 sets are not counted, as nothing bounds them in advance
     template <class Distances>
-    static size_t getSlabLimit(const Distances &distances, size_t held, const Options &options)
+    static size_t getSlabLimit(const Distances &distances, size_t held, size_t edges, const Options &options)
     {
         if (!options.memory_budget)
         {
@@ -4495,8 +4919,20 @@ private:
         size_t fixed = distances.getBytes() + held + getBitsetBytes(n, 1) + SORT_SPARE_BYTES +
                        static_cast<size_t>(n) * VERTEX_BYTES;
         size_t budget = *options.memory_budget;
-        size_t limit = budget > fixed ? (budget - fixed) / sizeof(Entry) : 0;
-        return max(limit, MIN_SLAB_EDGES);
+        auto getLimit = [&]()
+        {
+            return max(budget > fixed ? (budget - fixed) / sizeof(Entry) : 0, MIN_SLAB_EDGES);
+        };
+        // the grid is built only for several slabs: charging it when one slab fits would split the edges, and
+        // the second pass would cost more than the grid saves
+        if constexpr (is_same_v<Distances, PointDistances>)
+        {
+            if (getLimit() < edges)
+            {
+                fixed += PointGrid::getBytes(distances);
+            }
+        }
+        return getLimit();
     }
 
     // the caller's points stay alive beside their flattened copy
