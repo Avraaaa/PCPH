@@ -868,6 +868,44 @@ public:
         return cutoff < threshold ? cutoff : numeric_limits<double>::infinity();
     }
 
+    // whether every coordinate is finite and the extents sum below 1e150, so that every squared length, at most the
+    // square of that sum, is finite: the radius and the count check each distance, which a certified cloud skips,
+    // and the grid's cells need finite extents
+    static bool isSafe(const PointDistances &distances)
+    {
+        double reach = 0.0;
+        for (size_t k = 0; k < distances.getDimension(); k++)
+        {
+            const double *axis = distances.getAxis(k);
+            double low = numeric_limits<double>::infinity();
+            double high = -low;
+            for (int v = 0; v < distances.size(); v++)
+            {
+                if (!isfinite(axis[v]))
+                {
+                    return false;
+                }
+                low = min(low, axis[v]);
+                high = max(high, axis[v]);
+            }
+            reach += high - low;
+        }
+        return reach < 1e150;
+    }
+
+    // at most the enclosing radius as the engine computes it: two points lie the widest extent apart on its axis,
+    // so every point is at least half that from one of them, and the margins take in the rounding of that length
+    // (and of squares that underflow)
+    double getRadiusBound() const
+    {
+        double widest = 0.0;
+        for (size_t k = 0; k < dimension; k++)
+        {
+            widest = max(widest, highest[k] - lowest[k]);
+        }
+        return widest / 2 * (1 - 1e-12) - 1e-150;
+    }
+
     // at most the distance from any point of the bounding box to its nearest input point, or infinity once that
     // would pass limit: each cell is cut into pieces, and a piece is bounded by its farthest corner from the best
     // point in the cells around it; the cuts chain from the lowest coordinate to the highest, so the pieces
@@ -2048,26 +2086,26 @@ public:
         // planning and filling both read the rows
         grid = nullptr;
 #endif
-        vector<EdgeSlab> plans = planSlabs(distanceMatrix, threshold, histogram, max<size_t>(1, slabLimit), grid);
-        size_t largest = 0;
-        for (const EdgeSlab &plan : plans)
-        {
-            largest = max(largest, plan.size);
-        }
         // a point cloud filled in several slabs reads, for each, only the cells that can hold its lengths; a grid
-        // built here is built first, so its temporary arrays are gone before the slab is reserved, and only for
-        // several slabs, as the budget counts it only then; the caller's grid is counted in its budget and may
-        // serve a single slab too
+        // built here is built first, so its temporary arrays are gone before the slab is reserved, and before the
+        // plan, whose split of an oversized bucket reads it too; only for several slabs, as the budget counts
+        // it only then; the caller's grid is counted in its budget and may serve a single slab too
         optional<PointGrid> own;
         if constexpr (is_same_v<Distances, PointDistances>)
         {
 #if !defined(HOMOLOGY_NO_GRID)
-            if (!grid && plans.size() > 1 && PointGrid::isUseful(distanceMatrix))
+            if (!grid && histogram.count > max<size_t>(1, slabLimit) && PointGrid::isUseful(distanceMatrix))
             {
                 own.emplace(distanceMatrix);
                 grid = &*own;
             }
 #endif
+        }
+        vector<EdgeSlab> plans = planSlabs(distanceMatrix, threshold, histogram, max<size_t>(1, slabLimit), grid);
+        size_t largest = 0;
+        for (const EdgeSlab &plan : plans)
+        {
+            largest = max(largest, plan.size);
         }
         // reserved once at the largest slab: growing would hold two buffers at once
         vector<pair<double, int64_t>> slab;
@@ -3444,11 +3482,33 @@ private:
 class ActiveH1
 {
 public:
-    explicit ActiveH1(int n)
+#if defined(HOMOLOGY_H1_LISTS)
+    // small enough that the tests move some of their lists to the plane mid-stream
+    static constexpr size_t LIST_WORK = 2;
+#else
+    // the entries the lists may mark and read a birth on average: uniform cubes of 32,000 and 64,000 points take
+    // 135 and 137, a clique of thousands of coincident points thousands
+    static constexpr size_t LIST_WORK = 1024;
+#endif
+
+    // lists says the earlier edges are kept as neighbour lists rather than a plane of n^2 bits; under a memory
+    // budget the slabs are sized for the lists, which then stay: a hub costs time rather than memory
+    explicit ActiveH1(int n, bool lists = false, bool movable = true)
     {
         this->n = n;
+        this->lists = lists;
+        this->movable = movable;
         words = (n + 63) / 64;
-        before.assign(static_cast<size_t>(n) * words, 0);
+        if (lists)
+        {
+            neighbours.resize(n);
+            marks[0].assign(n, 0);
+            marks[1].assign(n, 0);
+        }
+        else
+        {
+            before.assign(static_cast<size_t>(n) * words, 0);
+        }
         by_vertex.resize(n);
         seen.assign(n, 0);
         seeds.resize(n);
@@ -3472,6 +3532,34 @@ public:
         connect(u, v);
     }
 
+    // two entries an edge, up to twice that while a list doubles, and each vertex's list and marks
+    static size_t getListBytes(int n, size_t edges)
+    {
+        return 4 * sizeof(int) * edges + static_cast<size_t>(n) * (sizeof(vector<int>) + 2 * sizeof(int));
+    }
+
+    // a stream that goes on past the edges the lists were chosen for moves to the plane, whose size is fixed
+    void usePlane()
+    {
+        if (!lists)
+        {
+            return;
+        }
+        before.assign(static_cast<size_t>(n) * words, 0);
+        for (int a = 0; a < n; a++)
+        {
+            for (int b : neighbours[a])
+            {
+                before[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
+            }
+        }
+        // swapped, as assigning {} would keep the outer capacity
+        vector<vector<int>>().swap(neighbours);
+        marks = {};
+        lists = false;
+        cout << "Moved to the plane after " << next_rank << " births" << endl;
+    }
+
     // a set is stored only while it is not empty, and its record with it
     bool isEmpty() const
     {
@@ -3493,8 +3581,20 @@ public:
 private:
     int n;
     int words;
+    bool lists;
+    bool movable;
+    // the entries the lists have marked and read: a hub makes every test read its whole list where the plane
+    // stops at the first common bit, so past LIST_WORK a birth, and the n words a vertex that building the
+    // plane costs, the plane takes over
+    size_t list_work = 0;
     // adjacency of every edge before the current one in (value, index) order, one bit per pair
     vector<uint64_t> before;
+    // or the same adjacency as lists, in the order the edges came; the earlier neighbours of u (side 0) and of
+    // v (side 1) are marked with the edge's stamp the first time a test needs them
+    vector<vector<int>> neighbours;
+    array<vector<int>, 2> marks;
+    array<int, 2> marked = {0, 0};
+    int stamp = 0;
     int next_rank = 0;
     // only live sets are stored: a dense slot per birth would cost more than the edges themselves
     KeySets R;
@@ -3519,6 +3619,12 @@ private:
 
     void connect(int a, int b)
     {
+        if (lists)
+        {
+            neighbours[a].push_back(b);
+            neighbours[b].push_back(a);
+            return;
+        }
         before[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
         before[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
     }
@@ -3530,9 +3636,35 @@ private:
         return static_cast<int64_t>(c) * (c - 1) * (c - 2) / 6 + static_cast<int64_t>(b) * (b - 1) / 2 + a;
     }
 
+    const vector<int> &getMarks(int side, int a)
+    {
+        if (marked[side] != stamp)
+        {
+            for (int w : neighbours[a])
+            {
+                marks[side][w] = stamp;
+            }
+            list_work += neighbours[a].size();
+            marked[side] = stamp;
+        }
+        return marks[side];
+    }
+
+    // whether (a, w) is an earlier edge, a being u (side 0) or v (side 1)
+    bool isEarlier(int side, int a, int w)
+    {
+        return lists ? getMarks(side, a)[w] == stamp : isBefore(a, w);
+    }
+
     void enumerate(int x, int u, int v, double value, vector<Interval> &intervals)
     {
+        if (lists && movable && list_work > LIST_WORK * static_cast<size_t>(x) + static_cast<size_t>(n) * words)
+        {
+            usePlane();
+        }
         current = x;
+        // ranks stay below the largest int, so the stamps never wrap
+        stamp = x + 1;
         for (int w : seen_vertices)
         {
             seen[w] = 0;
@@ -3547,7 +3679,7 @@ private:
             // (a, w) is an earlier active edge, so x is youngest exactly when (b, w) is earlier too
             for (auto [rank, w] : by_vertex[a])
             {
-                if (isBefore(b, w))
+                if (isEarlier(b == u ? 0 : 1, b, w))
                 {
                     if (!seen[w])
                     {
@@ -3620,8 +3752,24 @@ private:
     }
 
     // any vertex joined to both ends by earlier edges closes a triangle with x as youngest edge
-    int findLeftover(int u, int v) const
+    int findLeftover(int u, int v)
     {
+        if (lists)
+        {
+            // one end's list read against the other's marks: an end already marked, else the shorter list marked
+            int side = marked[0] == stamp ? 0 : (marked[1] == stamp ? 1 : (neighbours[u].size() <= neighbours[v].size()
+                                                                            ? 0 : 1));
+            const vector<int> &own = getMarks(side, side == 0 ? u : v);
+            for (int w : neighbours[side == 0 ? v : u])
+            {
+                list_work++;
+                if (own[w] == stamp && !seen[w])
+                {
+                    return w;
+                }
+            }
+            return -1;
+        }
         const uint64_t *rowU = &before[static_cast<size_t>(u) * words];
         const uint64_t *rowV = &before[static_cast<size_t>(v) * words];
         for (int k = 0; k < words; k++)
@@ -4934,7 +5082,8 @@ public:
         auto histogram = Persistence::countEdges(distanceMatrix, threshold);
         if (canStream(distanceMatrix, options, cycles, histogram))
         {
-            return streamActive(distanceMatrix, threshold, histogram, options, 0, start, filtrationTime, cycles,
+            return streamActive(distanceMatrix, threshold, histogram, nullopt, nullopt,
+                                numeric_limits<double>::infinity(), options, 0, start, filtrationTime, cycles,
                                 [&]()
                                 {
                                     distanceMatrix = DistanceMatrix(0);
@@ -4962,7 +5111,8 @@ public:
     }
 
     // a point cloud: the edges come from distances computed a row at a time, so no matrix is built unless
-    // dense cohomology needs it
+    // dense cohomology needs it; threshold receives the length the Betti numbers are counted at, the given one or
+    // the enclosing radius, or a bound of the radius below it when the h1 pass certifies its end first
     static vector<Interval> reduction(const vector<Point> &points, const Options &options, double &threshold,
                                       double &filtrationTime, vector<Cycle> *cycles = nullptr)
     {
@@ -4974,6 +5124,58 @@ public:
         {
             return reduction(DistanceMatrix::fromRows(distances), options, threshold, filtrationTime, cycles);
         }
+        optional<PointGrid> grid;
+        double cutoff = numeric_limits<double>::infinity();
+        auto stream = [&](optional<EdgeHistogram> histogram, optional<EdgeHistogram> prefix)
+        {
+            return streamActive(distances, threshold, std::move(histogram), std::move(prefix), std::move(grid),
+                                cutoff, options, getPointBytes(points), start, filtrationTime, cycles, []()
+                                {
+                                });
+        };
+        // the edges up to the certified end, from the grid; ranks are ints, so a prefix of 2^31 edges or more is
+        // left to the passes below, as canStream leaves such a stream
+        auto countPrefix = [&]() -> optional<EdgeHistogram>
+        {
+            EdgeHistogram prefix = Persistence::countEdges(distances, *grid, cutoff * PREFIX_FRACTION);
+            size_t limit = numeric_limits<int>::max();
+            // the tests plan a fraction of the prefix and resume, so the whole must fit the ranks too
+            if (prefix.count < limit &&
+                (PREFIX_FRACTION == 1.0 || Persistence::countEdges(distances, *grid, cutoff).count < limit))
+            {
+                return prefix;
+            }
+            // nor can a larger threshold help, or the full stream fit
+            cutoff = numeric_limits<double>::infinity();
+            grid.reset();
+            return nullopt;
+        };
+        auto certify = [&]() -> optional<EdgeHistogram>
+        {
+            cutoff = grid->getCutoff(threshold);
+            return cutoff < threshold ? countPrefix() : nullopt;
+        };
+#if defined(HOMOLOGY_NO_CUTOFF)
+        bool certifiable = false;
+#else
+        bool certifiable = getActiveDim(distances.size(), options, cycles, true) == 1 && distances.births.empty() &&
+                           (!options.threshold || *options.threshold > 0) && PointGrid::isUseful(distances);
+#endif
+        // a cloud whose h1 pass ends at a certified length before the threshold, or before a bound of the enclosing
+        // radius when none is given, needs neither the radius nor a count of every edge (section 1.16); one too
+        // wide for that is certified once the count has checked every distance
+        bool early = certifiable && PointGrid::isSafe(distances);
+        if (early)
+        {
+            grid.emplace(distances);
+            // with a certified end, the Betti numbers are counted at this bound rather than the radius: every bar
+            // ends before it, so any length past the end gives the same counts
+            threshold = options.threshold ? *options.threshold : grid->getRadiusBound();
+            if (auto prefix = certify())
+            {
+                return stream(nullopt, std::move(prefix));
+            }
+        }
         // getH0 checks every distance it reads, so a given threshold needs no pass of its own
         if (options.threshold)
         {
@@ -4983,14 +5185,31 @@ public:
         {
             threshold = distances.getRadius();
             cout << "Enclosing radius " << threshold << endl;
+            // the bound may fall short of the radius, which can still certify
+            if (grid)
+            {
+                if (auto prefix = certify())
+                {
+                    return stream(nullopt, std::move(prefix));
+                }
+            }
         }
+        // a failed certificate's grid is not held through the count: a stream of several slabs builds its own,
+        // in a pass over the points
+        grid.reset();
         auto histogram = Persistence::countEdges(distances, threshold);
         if (canStream(distances, options, cycles, histogram))
         {
-            return streamActive(distances, threshold, histogram, options, getPointBytes(points), start,
-                                filtrationTime, cycles, []()
-                                {
-                                });
+            if (certifiable && !early)
+            {
+                grid.emplace(distances);
+                if (auto prefix = certify())
+                {
+                    return stream(histogram, std::move(prefix));
+                }
+                grid.reset();
+            }
+            return stream(histogram, nullopt);
         }
         auto h0 = Persistence::getH0(distances, threshold, histogram);
         bool rows = false;
@@ -5125,14 +5344,14 @@ private:
     // paid for; the live h1 sets are not counted, as nothing bounds them in advance
     template <class Distances>
     static size_t getSlabLimit(const Distances &distances, size_t held, size_t edges, const Options &options,
-                               bool holdsGrid = false)
+                               size_t adjacency, bool holdsGrid = false)
     {
         if (!options.memory_budget)
         {
             return SLAB_EDGES;
         }
         int n = distances.size();
-        size_t fixed = distances.getBytes() + held + getBitsetBytes(n, 1) + SORT_SPARE_BYTES +
+        size_t fixed = distances.getBytes() + held + adjacency + SORT_SPARE_BYTES +
                        static_cast<size_t>(n) * VERTEX_BYTES;
         size_t budget = *options.memory_budget;
         auto getLimit = [&]()
@@ -5176,50 +5395,81 @@ private:
     // Kruskal's loop and the h1 pass run together over the sorted edges, one slab at a time, holding a
     // record only for each birth that owns a set
     // release is called once the last slab is consumed, so an owned matrix can go before the output grows
-    template <class Distances, class Release>
     // held is what the caller keeps alive beside the distances, for the budget
-    static vector<Interval> streamActive(const Distances &distances, double threshold, const EdgeHistogram &histogram,
-                                         const Options &options, size_t held, Clock::time_point start,
-                                         double &filtrationTime, vector<Cycle> *cycles, Release release)
+    // a point cloud can end early: past the certified length cutoff, from the caller's grid, once no class is alive,
+    // every edge closes a triangle with two earlier ones, so it neither joins two components nor leaves a cycle
+    // (section 1.16); the caller then counts only the prefix, the edges up to the certified end (or a fraction of
+    // it, in the tests), and the threshold is the radius bound until a resumed stream needs the radius itself
+    template <class Distances, class Release>
+    static vector<Interval> streamActive(const Distances &distances, double &threshold,
+                                         optional<EdgeHistogram> histogram, optional<EdgeHistogram> prefix,
+                                         optional<PointGrid> grid, double cutoff, const Options &options, size_t held,
+                                         Clock::time_point start, double &filtrationTime, vector<Cycle> *cycles,
+                                         Release release)
     {
         if (cycles)
         {
             cycles->clear();
         }
-        cout << "Filtration done, took " << histogram.count << " edges" << endl;
         int n = distances.size();
         vector<double> births = distances.births;
-        // a point cloud can end early: past the certified length, once no class is alive, every edge closes a
-        // triangle with two earlier ones, so it neither joins two components nor leaves a cycle (section 1.16)
-        double cutoff = numeric_limits<double>::infinity();
-        optional<PointGrid> grid;
-        if constexpr (is_same_v<Distances, PointDistances>)
+        auto getFull = [&]() -> const EdgeHistogram &
         {
-#if !defined(HOMOLOGY_NO_CUTOFF)
-            if (births.empty() && PointGrid::isUseful(distances))
+            if (!histogram)
             {
-                grid.emplace(distances);
-                cutoff = grid->getCutoff(threshold);
-                if (cutoff < threshold)
+                if constexpr (is_same_v<Distances, PointDistances>)
                 {
-                    cout << "Certified end at length " << cutoff << endl;
+                    if (!options.threshold)
+                    {
+                        threshold = distances.getRadius();
+                        cout << "Enclosing radius " << threshold << endl;
+                    }
                 }
-                else if (histogram.count <= getSlabLimit(distances, held, histogram.count, options))
-                {
-                    // a failed certificate's grid still serves a stream of several slabs, which the budget
-                    // counts it for; beside one slab it would only be held
-                    grid.reset();
-                }
+                histogram = Persistence::countEdges(distances, threshold);
             }
-#endif
+            return *histogram;
+        };
+        if (histogram)
+        {
+            cout << "Filtration done, took " << histogram->count << " edges" << endl;
         }
-        size_t slabLimit = getSlabLimit(distances, held, histogram.count, options, grid.has_value());
+        // the pass keeps its earlier edges as lists when they save at least a third of the plane, as the certified
+        // prefix of a cloud does (about 135 edges a point where the plane has n bits); a smaller saving is not
+        // worth a move to the plane, which holds both for a moment
+        auto useLists = [&]([[maybe_unused]] size_t edges, [[maybe_unused]] bool resumed)
+        {
+#if defined(HOMOLOGY_H1_LISTS)
+            // the tests take every stream on the lists, and move every resumed one to the plane
+            return !resumed;
+#else
+            return 3 * ActiveH1::getListBytes(n, edges) < 2 * getBitsetBytes(n, 1);
+#endif
+        };
+        auto getAdjacency = [&](size_t edges, bool lists)
+        {
+            return lists ? ActiveH1::getListBytes(n, edges) : getBitsetBytes(n, 1);
+        };
+        if (cutoff < threshold)
+        {
+            cout << "Certified end at length " << cutoff << endl;
+        }
+        // with a cutoff, only the edges up to it are planned and filled, from the grid: no class is alive there
+        // (section 1.16), so nothing follows; should one be, the rest streams as without one
+        double end = prefix ? cutoff * PREFIX_FRACTION : threshold;
+        if (prefix)
+        {
+            cout << "Filtration done, took " << prefix->count << " edges up to length " << end << endl;
+        }
+        size_t first = prefix ? prefix->count : histogram->count;
+        bool lists = useLists(first, false);
+        size_t slabLimit = getSlabLimit(distances, held, first, options, getAdjacency(first, lists),
+                                        grid.has_value());
         vector<Interval> intervals;
         vector<Interval> h0;
         {
             DisjointSet dsu(n, births);
             vector<bool> killed(n, false);
-            ActiveH1 pass(n);
+            ActiveH1 pass(n, lists, !options.memory_budget);
             // building and sorting the slabs is the filtration, Kruskal's loop and the h1 pass the reduction
             double consuming = 0.0;
             size_t slabs = 0;
@@ -5259,30 +5509,36 @@ private:
                 consuming += Milliseconds(Clock::now() - started).count();
                 return !stopped;
             };
-            // with a cutoff, only the edges up to it are counted, planned and filled, from the grid: no class is
-            // alive there (section 1.16), so nothing follows; should one be, the rest streams as without one
             if constexpr (is_same_v<Distances, PointDistances>)
             {
-                // a failed certificate may keep its grid for the slabs, but has no prefix
-                if (grid && cutoff < threshold)
+                if (prefix)
                 {
-                    double end = cutoff * PREFIX_FRACTION;
-                    // when the prefix holds every edge, the full count already describes it
-                    bool whole = histogram.largest <= end;
-                    EdgeHistogram prefix = whole ? histogram : Persistence::countEdges(distances, *grid, end);
-                    Persistence::fillEdges(distances, whole ? threshold : end, prefix, slabLimit, consume, &*grid);
+                    Persistence::fillEdges(distances, end, *prefix, slabLimit, consume, &*grid);
                     // the longest edge taken rather than the end: the same edges, and a resumed stream then
                     // meets equal lengths at the boundary, which the tests need to see each taken once
-                    if (prefix.count > 0)
+                    if (prefix->count > 0)
                     {
-                        skipped = prefix.largest;
+                        skipped = prefix->largest;
                     }
                     stopped = end >= cutoff && pass.isEmpty();
                 }
             }
             if (!stopped)
             {
-                Persistence::fillEdges(distances, threshold, histogram, slabLimit, consume, grid ? &*grid : nullptr);
+                const EdgeHistogram &full = getFull();
+                if (prefix)
+                {
+                    cout << "Resumed past the prefix, " << full.count << " edges in all" << endl;
+                    // a resumed stream takes every edge, which the lists may no longer be the smaller for
+                    if (lists && !useLists(full.count, true))
+                    {
+                        pass.usePlane();
+                    }
+                    slabLimit = getSlabLimit(distances, held, full.count, options,
+                                             getAdjacency(full.count, lists && useLists(full.count, true)),
+                                             grid.has_value());
+                }
+                Persistence::fillEdges(distances, threshold, full, slabLimit, consume, grid ? &*grid : nullptr);
             }
             // the grid goes before the output grows
             grid.reset();
