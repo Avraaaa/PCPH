@@ -985,8 +985,10 @@ public:
     // a length past which every edge (u, v) has a point w with (u, w) and (v, w) both strictly shorter, as the
     // engine computes them, or infinity: the point nearest the midpoint lies within the cover radius r of it,
     // so both are shorter once the edge is longer than 2 r, and the margins take in the rounding of every
-    // computed length (section 1.16)
-    double getCutoff(double threshold) const
+    // computed length (section 1.16); up to degree k >= 2 the end of section 1.21 instead, (r + 2 e) / (1 - J_k)
+    // with J_k the jung constant of a k-simplex rounded up, past which no class of degree k or less is alive
+    // idea from: Jung (1901), the smallest ball around a set of given diameter
+    double getCutoff(double threshold, int degree = 1) const
     {
         // the largest distance between two points is at most the sum of the extents, and a computed length errs
         // by under 4 units in the last place of that, and by under 1e-161 where squares underflow
@@ -996,8 +998,11 @@ public:
             reach += highest[k] - lowest[k];
         }
         double error = reach * 1e-13 + 1e-150;
-        double radius = getCoverRadius((threshold - 4 * error) / 2);
-        double cutoff = (2 * radius + 4 * error) * (1 + 1e-12);
+        // 1 - J_k is exact, as J_k lies in [1/2, 1), and for k = 1 these are the 2 r + 4 e of the h1 end to the bit
+        double jung = degree == 1 ? 0.5 : sqrt(degree / (2.0 * degree + 2.0)) * (1 + 1e-12);
+        double scale = 1 / (1 - jung);
+        double radius = getCoverRadius((threshold - 2 * scale * error) / scale);
+        double cutoff = (radius + 2 * error) * scale * (1 + 1e-12);
         return cutoff < threshold ? cutoff : numeric_limits<double>::infinity();
     }
 
@@ -4209,6 +4214,30 @@ protected:
     vector<pair<double, int64_t>> edges;
     // one bit per vertex pair: edges before the current one
     vector<uint64_t> before;
+    // the h2 pass's edges with active triangles, on the planes, so that its identity triangles are masked; none for
+    // the h3 pass, which needs every triangle
+    const vector<uint64_t> *skip_listed = nullptr;
+    int64_t masked = 0;
+#if defined(HOMOLOGY_SHADOW_SKIP)
+    bool identity_expected = false;
+    bool identity_seen = false;
+#endif
+
+    // idea from: Bauer, Ripser (2021), apparent pairs, here found a word at a time
+    // the third vertices w in this word of common whose triangle (u, v, w) changes nothing: an h2
+    // birth, since x = uv is not fresh and no side is active in h1, that the tetrahedron with the anchor z < w
+    // kills at once, since zw is before x, no side is listed in h2 and so the triangle is still the singleton when
+    // step 2 finds a leftover; the flags are read now, so the mask holds only until a triangle that is not in it
+    uint64_t getIdentities(int u, int v, int anchor, int k, uint64_t common, bool fresh) const
+    {
+        if (!skip_listed || fresh || getBit(active, u, v) || getBit(*skip_listed, u, v))
+        {
+            return 0;
+        }
+        const vector<uint64_t> &listed = *skip_listed;
+        return common & getRow(before, anchor)[k] &
+               ~(getRow(active, u)[k] | getRow(active, v)[k] | getRow(listed, u)[k] | getRow(listed, v)[k]);
+    }
     bool sparse = false;
     // sparse: each vertex's neighbours ascending, with the rank of the edge to each; an edge is before the
     // current edge x exactly when its rank is below x
@@ -4259,15 +4288,40 @@ protected:
             {
                 const uint64_t *rowU = getRow(before, u);
                 const uint64_t *rowV = getRow(before, v);
+                // the first third vertex, processed in full, then the anchor of the masks
+                int anchor = -1;
                 for (int k = 0; k < words; k++)
                 {
                     uint64_t common = rowU[k] & rowV[k];
                     while (common)
                     {
+                        uint64_t identities = anchor < 0 ? 0 : getIdentities(u, v, anchor, k, common, fresh);
+#if defined(HOMOLOGY_SHADOW_SKIP)
+                        // the checked build processes them all, and checks that each certified one is an identity
+                        identity_expected = (identities >> countr_zero(common)) & 1;
+                        masked += identity_expected;
+#else
+                        // the certified third vertices before the next one that is not, which may change the flags
+                        uint64_t ordinary = common & ~identities;
+                        uint64_t skipped = identities & (ordinary ? (ordinary & (~ordinary + 1)) - 1 : ~uint64_t(0));
+                        masked += popcount(skipped);
+                        common &= ~skipped;
+                        if (!common)
+                        {
+                            break;
+                        }
+#endif
                         int w = k * 64 + countr_zero(common);
                         common &= common - 1;
+                        anchor = anchor < 0 ? w : anchor;
                         bool born = addTriangle<Rows>(static_cast<int64_t>(x), u, v, w, value, fresh, intervals);
                         visit(static_cast<int64_t>(x), u, v, w, value, born);
+#if defined(HOMOLOGY_SHADOW_SKIP)
+                        if (identity_expected && (!born || !identity_seen))
+                        {
+                            throw logic_error("a masked triangle changed the reduction");
+                        }
+#endif
                     }
                 }
             }
@@ -4640,6 +4694,7 @@ public:
         : TriangleStream(n, std::move(births), merges, sparse)
     {
         listed.assign(getFlagWords(), 0);
+        skip_listed = sparse ? nullptr : &listed;
         seen.assign(n, 0);
         seen_bits.assign(words, 0);
         seeds.resize(n);
@@ -4656,6 +4711,10 @@ public:
         else
         {
             runWith<false>(intervals);
+        }
+        if (masked > 0)
+        {
+            cout << "Masked " << masked << " triangles" << endl;
         }
     }
 
@@ -4703,6 +4762,9 @@ private:
     template <bool Rows>
     void enumerate(int64_t t, int u, int v, int w, double value, vector<Interval> &intervals)
     {
+#if defined(HOMOLOGY_SHADOW_SKIP)
+        identity_seen = false;
+#endif
         size_t x = static_cast<size_t>(t / n);
         for (int z : seen_vertices)
         {
@@ -4777,6 +4839,9 @@ private:
                 if (fresh)
                 {
                     // t is still the singleton {t}, so it simply dies at its own value
+#if defined(HOMOLOGY_SHADOW_SKIP)
+                    identity_seen = seen_vertices.empty();
+#endif
                     return;
                 }
                 bar = reduced_two.at(t);
@@ -4981,6 +5046,11 @@ public:
                                                             numeric_limits<double>::infinity(), -1, -1,
                                                             getTetrahedronIndex(y), -1);
                                  });
+        // never, as nothing here sets skip_listed; printed so that the tests can see it
+        if (masked > 0)
+        {
+            cout << "Masked " << masked << " triangles" << endl;
+        }
     }
 
 private:
@@ -5459,8 +5529,9 @@ public:
         auto start = Clock::now();
         PointDistances distances(points);
         // with no threshold and no homology pass the reduction is dense, and computing every distance
-        // once into the matrix beats the four passes over the points
-        if (!options.threshold && getActiveDim(distances.size(), options, cycles, true) == 0)
+        // once into the matrix beats the four passes over the points, unless h2 or h3 may end early
+        bool dense = !options.threshold && getActiveDim(distances.size(), options, cycles, true) == 0;
+        if (dense && !hasHigherEnd(distances, options, cycles))
         {
             return reduction(DistanceMatrix::fromRows(distances), options, threshold, filtrationTime, cycles);
         }
@@ -5523,15 +5594,40 @@ public:
                 return stream(nullopt, std::move(prefix));
             }
         }
+        // up to h_k with k >= 2 no class of degree k or less is alive past the end of section 1.21, so no edge past it
+        // is read and every bar is the same; the Betti numbers are counted at the end, where they are those of the
+        // threshold or the radius
+        int degree = min(options.max_dim, distances.size() - 1);
+        double end = numeric_limits<double>::infinity();
+        optional<PointGrid> cover;
+        if (hasHigherEnd(distances, options, cycles))
+        {
+            cover.emplace(distances);
+            end = cover->getCutoff(options.threshold ? *options.threshold : cover->getRadiusBound(), degree);
+        }
         // getH0 checks every distance it reads, so a given threshold needs no pass of its own
-        if (options.threshold)
+        if (isfinite(end))
+        {
+            threshold = end;
+        }
+        else if (options.threshold)
         {
             threshold = *options.threshold;
         }
         else
         {
-            threshold = getRadius(distances, early);
-            cout << "Enclosing radius " << threshold << endl;
+            // a cloud bound for the matrix unless it ends builds the matrix now, once, and finds the radius there
+            optional<DistanceMatrix> matrix;
+            if (dense)
+            {
+                matrix.emplace(DistanceMatrix::fromRows(distances));
+                threshold = vietorisRips::getThreshold(*matrix, options);
+            }
+            else
+            {
+                threshold = getRadius(distances, early);
+                cout << "Enclosing radius " << threshold << endl;
+            }
             // the bound may fall short of the radius, which can still certify
             if (grid)
             {
@@ -5540,6 +5636,24 @@ public:
                     return stream(nullopt, std::move(prefix));
                 }
             }
+            if (cover)
+            {
+                end = cover->getCutoff(threshold, degree);
+                threshold = min(threshold, end);
+            }
+            // no end after all: the matrix, as the shortcut above, with the radius as its threshold
+            if (matrix && !isfinite(end))
+            {
+                Options given = options;
+                given.threshold = threshold;
+                return reduction(std::move(*matrix), given, threshold, filtrationTime, cycles);
+            }
+        }
+        cover.reset();
+        bool ended = isfinite(end);
+        if (ended)
+        {
+            cout << "Certified end at length " << end << endl;
         }
         // a failed certificate's grid is not held through the count: a stream of several slabs builds its own,
         // in a pass over the points
@@ -5596,18 +5710,19 @@ public:
         {
             // these two paths read only the edges, so kept squares go before them
             distances.dropSquares();
-            return runActive(pass, rows, distances.size(), std::move(h0), start, filtrationTime, cycles);
+            return checkEnd(runActive(pass, rows, distances.size(), std::move(h0), start, filtrationTime, cycles),
+                            ended);
         }
         if (isSparse(distances.size(), h0, options))
         {
             distances.dropSquares();
             SparseGraph source(distances.size(), h0);
-            return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
+            return checkEnd(reduce(source, std::move(h0), options, start, filtrationTime, cycles), ended);
         }
         // the matrix rows come from the same getRow as the edges, so the two agree to the bit
         auto distanceMatrix = DistanceMatrix::fromSquares(distances);
         DenseRips source(distanceMatrix, threshold);
-        return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
+        return checkEnd(reduce(source, std::move(h0), options, start, filtrationTime, cycles), ended);
     }
 
     static vector<Interval> reduction(int numberOfVertices, vector<Edge> edges, const Options &options,
@@ -5640,6 +5755,36 @@ public:
     }
 
 private:
+    // a cloud asked for h2 or h3 has the end of section 1.21 when its grid bounds the cover, as for the h1 end, which
+    // a run with cycles keeps out of too
+    static bool hasHigherEnd(const PointDistances &distances, const Options &options, vector<Cycle> *cycles)
+    {
+#if defined(HOMOLOGY_NO_CUTOFF)
+        return false;
+#endif
+        return min(options.max_dim, distances.size() - 1) >= 2 && !(options.want_cycles && cycles) &&
+               distances.births.empty() && (!options.threshold || *options.threshold > 0) &&
+               PointGrid::isUseful(distances) && PointGrid::isSafe(distances);
+    }
+
+    // past an end of section 1.21 the points are connected and no class of higher degree is alive, so a bar left
+    // open means the cover or its rounding is wrong, and is refused rather than reported as infinite
+    static vector<Interval> checkEnd(vector<Interval> intervals, bool ended)
+    {
+        if (ended)
+        {
+            int components = 0;
+            for (const Interval &interval : intervals)
+            {
+                if (isinf(interval.death) && (interval.dimension > 0 || ++components > 1))
+                {
+                    throw logic_error("a class outlived the certified end");
+                }
+            }
+        }
+        return intervals;
+    }
+
     // idea from: Bauer, Ripser (2021), sparse distance matrix below the threshold
     // a dense coface search reads every vertex, a sparse one only the shortest neighbour list
     static bool isSparse(int n, const H0Result &h0, const Options &options)
