@@ -5861,6 +5861,699 @@ private:
     }
 };
 
+// idea from: Boissonnat and Pritam (2020), edge collapse of flag complexes, here certified by dismantled links
+// in a forward sweep: an edge whose link among the edges before it is
+// dismantled is withheld; each insertion, one at a time, is checked against the withheld edges whose link it may
+// change, in H_j, the edges before them and the inserted ones after them: a link that gains a vertex dominated
+// there, or an edge whose own link there is a cone, keeps its homotopy type, and one that does not is certified
+// again from scratch, or its edge inserted at this length; the edges inserted, at the lengths that inserted them,
+// give the same bars in every degree, as each withheld link stays contractible
+class EdgeWithholding
+{
+public:
+    explicit EdgeWithholding(int n)
+    {
+        this->n = n;
+        words = (n + 63) / 64;
+        all.assign(static_cast<size_t>(n) * words, 0);
+        withheld.assign(static_cast<size_t>(n) * words, 0);
+        fragile.assign(static_cast<size_t>(n) * words, 0);
+        lists.resize(n);
+        row_a.assign(words, 0);
+        row_b.assign(words, 0);
+        link.assign(words, 0);
+        reached.assign(words, 0);
+        common.assign(words, 0);
+        part.assign(words, 0);
+        rows.reserve(64);
+        hints.assign(n, -1);
+        stale.assign(n, 0);
+    }
+
+    // moves each candidate of h0 to the length that inserts it, or drops it, and returns the number dropped; a tree
+    // edge is never withheld, and never changes a withheld link, as its ends have no common neighbour; a withheld
+    // candidate keeps its length and has its index complemented until it comes back
+    int64_t run(H0Result &h0)
+    {
+        vector<pair<double, int64_t>> &candidates = h0.candidates;
+        edges = &candidates;
+#if !defined(NDEBUG)
+        original = candidates;
+#endif
+        size_t next = 0;
+        int64_t count = 0;
+        for (size_t c = 0; c < candidates.size(); c++)
+        {
+            auto [value, index] = candidates[c];
+            int64_t rank = static_cast<int64_t>(c);
+            // past the budget no edge is withheld any more, and one withheld is inserted as soon as its link needs
+            // more than the local tests; inserting them all at once instead puts a block at one length, which slows
+            // the passes (torus4 500: 1.05 s against 0.08 s); links that cost this much rarely stay withheld
+            // (torus4 500 kept none of 123,243)
+            stopped = stopped || work > WORK_PER_EDGE * static_cast<int64_t>(c + 1) + WORK_SLACK;
+            // more edges come back than stay withheld: the input's ties or shape defeat it, and the edges that
+            // came back, out of their order, cost the passes more than it saves (grid 6^4 to h3: 2.0 s against 3.2
+            // s; R64 200, the T3 torus and the S3 sphere likewise), so the input's own order is put back
+            if (c >= GIVE_UP_CHECK && (c & (c - 1)) == 0 && returned > count)
+            {
+                return giveUp(c);
+            }
+            // the scans of the cascade read held edges even past the budget, as on a complete graph at one length
+            // past the cap, whose links all keep their apex: twice the budget, and it gives up
+            if (work > 2 * (WORK_PER_EDGE * static_cast<int64_t>(c + 1) + WORK_SLACK))
+            {
+                return giveUp(c);
+            }
+            while (next < h0.merges.size() &&
+                   pair(h0.merges[next].edge.value, h0.merges[next].edge.index) < pair(value, index))
+            {
+                setBit(all, h0.merges[next].edge.u, h0.merges[next].edge.v);
+                next++;
+            }
+            Edge edge = Edge::fromIndex(index, value);
+            // no edge after it has come yet, so its H_j is every edge before it; past the cap on withheld edges an
+            // arrival is inserted, as past the budget (a complete graph of 8,192 vertices would hold 33 million)
+            int apex = -1;
+            bool certified = !stopped && count < MAX_HELD && isCertified(edge.u, edge.v, rank, apex);
+            setBit(all, edge.u, edge.v);
+            if (certified)
+            {
+                hold(edge.u, edge.v, rank, apex);
+                lists[edge.u].emplace_back(static_cast<int>(rank), edge.v);
+                lists[edge.v].emplace_back(static_cast<int>(rank), edge.u);
+                candidates[c].second = ~index;
+                count++;
+                continue;
+            }
+            // with nothing withheld an insertion changes no link
+            if (count > 0)
+            {
+                insert(edge.u, edge.v, rank, value, count);
+            }
+        }
+        // the same at the end, on as many candidates as the first check; fewer cost little either way
+        if (candidates.size() >= GIVE_UP_CHECK && returned > count)
+        {
+            return giveUp(candidates.size());
+        }
+        // nothing withheld and nothing moved: every candidate is where it was, already in order
+        if (count == 0 && !changed)
+        {
+            return 0;
+        }
+        size_t kept = 0;
+        for (size_t c = 0; c < candidates.size(); c++)
+        {
+            if (candidates[c].second >= 0)
+            {
+                candidates[kept++] = candidates[c];
+            }
+        }
+        candidates.resize(kept);
+        sort(candidates.begin(), candidates.end());
+        changed = changed || count > 0;
+        return count;
+    }
+
+    // puts every candidate back as it came, at its own length and place, and withholds nothing
+    int64_t giveUp(size_t at)
+    {
+        vector<pair<double, int64_t>> &candidates = *edges;
+        for (pair<double, int64_t> &edge : candidates)
+        {
+            edge.second = edge.second < 0 ? ~edge.second : edge.second;
+        }
+        for (auto [c, length] : moved)
+        {
+            candidates[c].first = length;
+        }
+        assert(candidates == original);
+        changed = false;
+        given_up = at;
+        return 0;
+    }
+
+    // whether any edge was dropped or moved to a later length, so that the lengths are no longer the input's
+    bool isChanged() const
+    {
+        return changed;
+    }
+
+    // the withheld edges inserted again later
+    int64_t getReturned() const
+    {
+        return returned;
+    }
+
+    // the candidates given up at, or 0
+    size_t getGivenUp() const
+    {
+        return given_up;
+    }
+
+private:
+    class Held
+    {
+    public:
+        int rank = -1;
+        // a vertex of the link joined to all its other vertices, -1 when the link was only dismantled, or PENDING
+        // when the edge failed and waits in the cascade, still out of every H_j of rank j below its own
+        int apex = -1;
+    };
+    static constexpr int PENDING = -2;
+    // a heuristic budget, sampled between arrivals: the rows read per edge, on average, before withholding
+    // gives up: o3, R16 and the cubes read 15 to 48, torus4
+    // 500, which keeps nothing withheld, about 280
+    static constexpr int64_t WORK_PER_EDGE = 96;
+    static constexpr int64_t WORK_SLACK = 1 << 18;
+    // withheld edges at once: about 40 bytes each in the map and the two lists, so 128 MiB, and about twice that
+    // while the map grows into a new table
+    static constexpr int64_t MAX_HELD = (int64_t(128) << 20) / 40;
+    // the first candidate count at which withheld and returned edges are compared, then every power of two: the
+    // inputs it pays on hold back ten times more than come back at 4,096 (cube, o3, R16), the others hold back
+    // fewer (the grid 3 against 516, R64 576 against 1,291) or fall behind by 32,768 (T3 4,600 against 24,171)
+    static constexpr size_t GIVE_UP_CHECK = 4096;
+    size_t given_up = 0;
+    // the candidates that came back, with the lengths they had
+    vector<pair<size_t, double>> moved;
+#if !defined(NDEBUG)
+    // the checked builds keep the input's candidates, which giving up must restore exactly
+    vector<pair<double, int64_t>> original;
+#endif
+    vector<pair<double, int64_t>> *edges = nullptr;
+    bool changed = false;
+    int64_t returned = 0;
+    int64_t work = 0;
+    bool stopped = false;
+    int64_t fragile_count = 0;
+
+    // a dismantled link is tried with the vertex of most neighbours in it as the anchor, then the last vertex that
+    // dominated, then the first few reached neighbours, over a few passes, as the star tests do
+    static constexpr int TRIES = 2;
+    static constexpr int PASSES = 8;
+    int n;
+    int words;
+    // every edge come so far, the withheld ones, and the withheld ones whose link has no apex
+    vector<uint64_t> all, withheld, fragile;
+    // the withheld edges at each vertex, (rank, other end), in the order they came, so by rank; an entry stays when
+    // its edge is inserted, and the withheld plane tells
+    vector<vector<pair<int, int>>> lists;
+    PivotMap<Held> held_edges;
+    vector<uint64_t> row_a, row_b, link, reached, common, part, filtered;
+    vector<int> members;
+    // the apex of the last link certified at each vertex, tried first on its next edge
+    vector<int> hints;
+    // the entries of inserted edges in each list
+    vector<int64_t> stale;
+    vector<const uint64_t *> rows;
+    vector<array<int64_t, 3>> cascade;
+
+    static int64_t getKey(int a, int b)
+    {
+        return Edge::getKey(min(a, b), max(a, b));
+    }
+
+    void setBit(vector<uint64_t> &bits, int a, int b)
+    {
+        bits[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
+        bits[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
+    }
+
+    void clearBit(vector<uint64_t> &bits, int a, int b)
+    {
+        bits[static_cast<size_t>(a) * words + (b >> 6)] &= ~(uint64_t(1) << (b & 63));
+        bits[static_cast<size_t>(b) * words + (a >> 6)] &= ~(uint64_t(1) << (a & 63));
+    }
+
+    bool getBit(const vector<uint64_t> &bits, int a, int b) const
+    {
+        return (bits[static_cast<size_t>(a) * words + (b >> 6)] >> (b & 63)) & 1;
+    }
+
+    const uint64_t *getRow(const vector<uint64_t> &bits, int a) const
+    {
+        return bits.data() + static_cast<size_t>(a) * words;
+    }
+
+    void hold(int a, int b, int64_t rank, int apex)
+    {
+        setBit(withheld, a, b);
+        held_edges.emplace(getKey(a, b), Held()).first->rank = static_cast<int>(rank);
+        setApex(a, b, apex);
+    }
+
+    void setApex(int a, int b, int apex)
+    {
+        const_cast<Held *>(held_edges.find(getKey(a, b)))->apex = apex;
+        bool was = getBit(fragile, a, b);
+        if (apex == -1)
+        {
+            setBit(fragile, a, b);
+        }
+        else
+        {
+            clearBit(fragile, a, b);
+        }
+        fragile_count += static_cast<int64_t>(getBit(fragile, a, b)) - was;
+    }
+
+    // whether the edge pq is in H_j: come, and inserted or withheld before rank j
+    bool isEarlier(int p, int q, int64_t j) const
+    {
+        if (!getBit(all, p, q))
+        {
+            return false;
+        }
+        return !getBit(withheld, p, q) || held_edges.find(getKey(p, q))->rank < j;
+    }
+
+    // the row of x in H_j: its row of every edge come, unless a withheld edge after rank j is there to take out; then
+    // a copy in the buffer, of n/64 words, from the shorter side of x's list: every edge come without the withheld
+    // ones after j, or the inserted edges with the withheld ones before j
+    const uint64_t *getEarlierRow(int x, int64_t j, uint64_t *buffer)
+    {
+        const vector<pair<int, int>> &list = lists[x];
+        const uint64_t *row = getRow(all, x);
+        if (list.empty() || list.back().first <= j)
+        {
+            return row;
+        }
+        const uint64_t *held = getRow(withheld, x);
+        auto split = upper_bound(list.begin(), list.end(), pair(static_cast<int>(j), numeric_limits<int>::max()));
+        bool after = list.end() - split <= split - list.begin();
+        work += 1 + min(list.end() - split, split - list.begin()) / 16;
+        for (int w = 0; w < words; w++)
+        {
+            buffer[w] = after ? row[w] : row[w] & ~held[w];
+        }
+        for (auto entry = after ? split : list.begin(); entry != (after ? list.end() : split); entry++)
+        {
+            int y = entry->second;
+            uint64_t bit = uint64_t(1) << (y & 63);
+            if (held[y >> 6] & bit)
+            {
+                buffer[y >> 6] = after ? buffer[y >> 6] & ~bit : buffer[y >> 6] | bit;
+            }
+        }
+        return buffer;
+    }
+
+    // drops the entries of inserted edges from a list once they are half of it
+    void release(int x)
+    {
+        if (++stale[x] * 2 > static_cast<int64_t>(lists[x].size()))
+        {
+            const uint64_t *held = getRow(withheld, x);
+            erase_if(lists[x], [&](const pair<int, int> &entry)
+                     {
+                         return !((held[entry.second >> 6] >> (entry.second & 63)) & 1);
+                     });
+            stale[x] = 0;
+        }
+    }
+
+    // the insertions, one at a time: each withheld edge whose link the insertion may change is checked against that
+    // one change, so its link before it is certified; an edge that fails waits in the cascade, out of every H_j
+    // below its rank, until its own turn (each check sees the H_j of its moment)
+    void insert(int u, int v, int64_t rank, double value, int64_t &count)
+    {
+        cascade.push_back({u, v, rank});
+        while (!cascade.empty())
+        {
+            auto [first, second, k] = cascade.back();
+            cascade.pop_back();
+            int x = static_cast<int>(first);
+            int y = static_cast<int>(second);
+            if (getBit(withheld, x, y))
+            {
+                clearBit(withheld, x, y);
+                held_edges.erase(getKey(x, y));
+                release(x);
+                release(y);
+            }
+            // a withheld edge pb at an end p of the inserted edge pq gains q in its link if bq is in H_j; a cone
+            // stays one if q is joined to its apex
+            for (auto [p, q] : {pair(x, y), pair(y, x)})
+            {
+                const uint64_t *rowP = getRow(withheld, p);
+                const uint64_t *rowQ = getRow(all, q);
+                for (int w = 0; w < words; w++)
+                {
+                    for (uint64_t ends = rowP[w] & rowQ[w]; ends; ends &= ends - 1)
+                    {
+                        int b = w * 64 + countr_zero(ends);
+                        work++;
+                        Held held = *held_edges.find(getKey(p, b));
+                        if (held.rank >= k || held.apex == PENDING || !isEarlier(b, q, held.rank) ||
+                            (held.apex >= 0 && isEarlier(held.apex, q, held.rank)))
+                        {
+                            continue;
+                        }
+                        if (!hasDominatedVertex(p, b, held.rank, q))
+                        {
+                            check(p, b, held.rank, value, count);
+                        }
+                        else if (held.apex >= 0)
+                        {
+                            setApex(p, b, -1);
+                        }
+                    }
+                }
+            }
+            // a withheld edge ab off the inserted one gains xy as an edge of its link if x and y are both in it,
+            // which leaves a cone a cone, so only the links with no apex are checked
+            if (fragile_count == 0)
+            {
+                continue;
+            }
+            const uint64_t *rowX = getRow(all, x);
+            const uint64_t *rowY = getRow(all, y);
+            for (int w = 0; w < words; w++)
+            {
+                common[w] = rowX[w] & rowY[w];
+            }
+            for (int w = 0; w < words; w++)
+            {
+                for (uint64_t ends = common[w]; ends; ends &= ends - 1)
+                {
+                    int a = w * 64 + countr_zero(ends);
+                    const uint64_t *rowA = getRow(fragile, a);
+                    for (int q = a >> 6; q < words; q++)
+                    {
+                        uint64_t others = rowA[q] & common[q];
+                        if (q == (a >> 6))
+                        {
+                            others &= ~((uint64_t(2) << (a & 63)) - 1);
+                        }
+                        for (; others; others &= others - 1)
+                        {
+                            int b = q * 64 + countr_zero(others);
+                            work++;
+                            int64_t j = held_edges.find(getKey(a, b))->rank;
+                            if (j >= k || !isEarlier(a, x, j) || !isEarlier(a, y, j) || !isEarlier(b, x, j) ||
+                                !isEarlier(b, y, j) || hasConeLink(a, b, j, x, y))
+                            {
+                                continue;
+                            }
+                            check(a, b, j, value, count);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // the link of pb in H_j, with q just joined: q is dominated there if some s among q's neighbours in it is joined
+    // to all the others, and then removing q is a strong collapse back to the certified link (Barmak and Minian)
+    bool hasDominatedVertex(int p, int b, int64_t j, int q)
+    {
+        const uint64_t *rowP = getEarlierRow(p, j, row_a.data());
+        const uint64_t *rowB = getEarlierRow(b, j, row_b.data());
+        const uint64_t *rowQ = getEarlierRow(q, j, reached.data());
+        for (int w = 0; w < words; w++)
+        {
+            part[w] = rowP[w] & rowB[w] & rowQ[w];
+        }
+        return isCone(j);
+    }
+
+    // the link of ab in H_j, with the edge xy just joined between two of its vertices: the link keeps its homotopy
+    // type if the link of xy within it (their common neighbours there) is a cone (1.24, Lemma 1 one degree down)
+    bool hasConeLink(int a, int b, int64_t j, int x, int y)
+    {
+        const uint64_t *rowA = getEarlierRow(a, j, row_a.data());
+        const uint64_t *rowB = getEarlierRow(b, j, row_b.data());
+        for (int w = 0; w < words; w++)
+        {
+            part[w] = rowA[w] & rowB[w];
+        }
+        const uint64_t *rowX = getEarlierRow(x, j, row_a.data());
+        for (int w = 0; w < words; w++)
+        {
+            part[w] &= rowX[w];
+        }
+        const uint64_t *rowY = getEarlierRow(y, j, row_a.data());
+        for (int w = 0; w < words; w++)
+        {
+            part[w] &= rowY[w];
+        }
+        return isCone(j);
+    }
+
+    // whether some vertex of the set in part is joined in H_j to all its others, trying the first few
+    bool isCone(int64_t j)
+    {
+        work += TRIES + 4;
+        int tried = 0;
+        for (int w = 0; w < words; w++)
+        {
+            for (uint64_t bits = part[w]; bits && tried <= TRIES; bits &= bits - 1)
+            {
+                int s = w * 64 + countr_zero(bits);
+                tried++;
+                const uint64_t *rowS = getEarlierRow(s, j, row_b.data());
+                bool joined = true;
+                for (int q = 0; q < words && joined; q++)
+                {
+                    uint64_t rest = part[q] & ~rowS[q];
+                    if (q == w)
+                    {
+                        rest &= ~(uint64_t(1) << (s & 63));
+                    }
+                    joined = !rest;
+                }
+                if (joined)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // certifies the withheld edge ab of rank j from scratch, or marks it to be inserted at this length
+    void check(int a, int b, int64_t j, double value, int64_t &count)
+    {
+        int apex = -1;
+        if (!stopped && isCertified(a, b, j, apex))
+        {
+            setApex(a, b, apex);
+            return;
+        }
+        const_cast<Held *>(held_edges.find(getKey(a, b)))->apex = PENDING;
+        fragile_count -= getBit(fragile, a, b);
+        clearBit(fragile, a, b);
+        pair<double, int64_t> &edge = (*edges)[j];
+        changed = changed || edge.first != value;
+        moved.emplace_back(static_cast<size_t>(j), edge.first);
+        edge = {value, ~edge.second};
+        returned++;
+        count--;
+        cascade.push_back({a, b, j});
+    }
+
+    // whether the flag complex of the link of ab in H_j is dismantled, so contractible (Lemma 3);
+    // apex receives a vertex of the link joined to all its others, if the anchor is one
+    bool isCertified(int a, int b, int64_t j, int &apex)
+    {
+        const uint64_t *rowA = getEarlierRow(a, j, row_a.data());
+        const uint64_t *rowB = getEarlierRow(b, j, row_b.data());
+        int first = words;
+        int last = 0;
+        for (int k = 0; k < words; k++)
+        {
+            link[k] = rowA[k] & rowB[k];
+            if (link[k])
+            {
+                first = min(first, k);
+                last = k + 1;
+            }
+        }
+        if (last == 0)
+        {
+            return false;
+        }
+        // the apex last certified at a or b, when it is in this link and joined to all of it
+        for (int hint : {hints[a], hints[b]})
+        {
+            if (hint >= 0 && ((link[hint >> 6] >> (hint & 63)) & 1))
+            {
+                work++;
+                const uint64_t *rowH = getEarlierRow(hint, j, filtered.data());
+                bool joined = true;
+                for (int k = first; k < last && joined; k++)
+                {
+                    uint64_t rest = link[k] & ~rowH[k];
+                    if (k == (hint >> 6))
+                    {
+                        rest &= ~(uint64_t(1) << (hint & 63));
+                    }
+                    joined = !rest;
+                }
+                if (joined)
+                {
+                    apex = hint;
+                    return true;
+                }
+            }
+        }
+        // each member's row in H_j, read in the link's words, only now that no hint was an apex; the copies,
+        // if any, take n/64 words each
+        members.clear();
+        for (int k = first; k < last; k++)
+        {
+            for (uint64_t bits = link[k]; bits; bits &= bits - 1)
+            {
+                members.push_back(k * 64 + countr_zero(bits));
+            }
+        }
+        size_t size = members.size();
+        work += static_cast<int64_t>(size);
+        rows.resize(size);
+        if (filtered.size() < size * words)
+        {
+            filtered.resize(size * words);
+        }
+        int centre = 0;
+        int most = -1;
+        for (size_t m = 0; m < size; m++)
+        {
+            rows[m] = getEarlierRow(members[m], j, filtered.data() + m * words);
+            int degree = 0;
+            for (int k = first; k < last; k++)
+            {
+                degree += popcount(rows[m][k] & link[k]);
+            }
+            if (degree > most)
+            {
+                most = degree;
+                centre = static_cast<int>(m);
+            }
+            // an apex ends the search: the rest of the rows are read only for a dismantling
+            if (degree == static_cast<int>(size) - 1)
+            {
+                apex = members[centre];
+                hints[a] = apex;
+                hints[b] = apex;
+                return true;
+            }
+        }
+        return isDismantled(centre, first, last);
+    }
+
+    int getMember(int x) const
+    {
+        return static_cast<int>(lower_bound(members.begin(), members.end(), x) - members.begin());
+    }
+
+    bool isDismantled(int anchor, int first, int last)
+    {
+        for (int k = first; k < last; k++)
+        {
+            reached[k] = rows[anchor][k] & link[k];
+        }
+        int vertex = members[anchor];
+        reached[vertex >> 6] |= uint64_t(1) << (vertex & 63);
+        int recent = anchor;
+        for (int pass = 0; pass < PASSES; pass++)
+        {
+            bool progress = false;
+            bool left = false;
+            // a pass tries up to TRIES + 2 rows for each vertex not yet reached
+            work += static_cast<int64_t>(members.size());
+            for (size_t m = 0; m < members.size(); m++)
+            {
+                int x = members[m];
+                if ((reached[x >> 6] >> (x & 63)) & 1)
+                {
+                    continue;
+                }
+                if (isDominated(static_cast<int>(m), first, last, anchor, recent))
+                {
+                    reached[x >> 6] |= uint64_t(1) << (x & 63);
+                    progress = true;
+                }
+                else
+                {
+                    left = true;
+                }
+            }
+            // a vertex refused early in a pass may be reached later in it, so only an unreached vertex counts
+            if (left)
+            {
+                left = false;
+                for (int k = first; k < last && !left; k++)
+                {
+                    left = (link[k] & ~reached[k]) != 0;
+                }
+            }
+            if (!left)
+            {
+                return true;
+            }
+            if (!progress)
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // whether some s joined to x among the vertices reached is joined to all of x's other reached neighbours; s is
+    // the anchor, the last s that dominated, then the first few in order (members, by position)
+    bool isDominated(int x, int first, int last, int anchor, int &recent) const
+    {
+        const uint64_t *rowX = rows[x];
+        auto dominates = [&](int s)
+        {
+            int vertex = members[s];
+            int k = vertex >> 6;
+            if (!((rowX[k] >> (vertex & 63)) & 1) || !((reached[k] >> (vertex & 63)) & 1))
+            {
+                return false;
+            }
+            const uint64_t *rowS = rows[s];
+            for (int q = first; q < last; q++)
+            {
+                uint64_t rest = rowX[q] & reached[q] & ~rowS[q];
+                if (q == k)
+                {
+                    rest &= ~(uint64_t(1) << (vertex & 63));
+                }
+                if (rest)
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (dominates(anchor))
+        {
+            recent = anchor;
+            return true;
+        }
+        if (recent != anchor && dominates(recent))
+        {
+            return true;
+        }
+        int tried = 0;
+        for (int q = first; q < last && tried < TRIES; q++)
+        {
+            for (uint64_t candidates = rowX[q] & reached[q]; candidates && tried < TRIES; candidates &= candidates - 1)
+            {
+                int s = getMember(q * 64 + countr_zero(candidates));
+                tried++;
+                if (s != anchor && s != recent && dominates(s))
+                {
+                    recent = s;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
 class Coboundary
 {
     // the planes of the h2 and h3 passes: 128 MB covers about 19,000 vertices in h2
@@ -5921,6 +6614,8 @@ class Coboundary
     static constexpr size_t VERTEX_BYTES = 256;
     using Entry = pair<double, int64_t>;
     using Heap = priority_queue<Entry, vector<Entry>, greater<Entry>>;
+    // the most vertices whose edges are withheld: three planes of 8 MiB each
+    static constexpr int WITHHOLD_VERTICES = 8192;
 
 public:
     static vector<Interval> reduction(DistanceMatrix distanceMatrix, const Options &options,
@@ -5939,6 +6634,8 @@ public:
                                 });
         }
         auto h0 = Persistence::getH0(distanceMatrix, threshold, histogram);
+        // withheld edges change lengths, which the dense source would read from the matrix
+        bool withheld = withhold(distanceMatrix.size(), h0, options, !distanceMatrix.births.empty());
         bool rows = false;
         if (int pass = getActivePass(distanceMatrix.size(), options, cycles, h0, rows))
         {
@@ -5947,7 +6644,7 @@ public:
             distanceMatrix = DistanceMatrix(0);
             return runActive(pass, rows, n, std::move(h0), start, filtrationTime, cycles);
         }
-        if (isSparse(distanceMatrix.size(), h0, options))
+        if (withheld || isSparse(distanceMatrix.size(), h0, options))
         {
             // the neighbour lists come from the edges alone
             int n = distanceMatrix.size();
@@ -6144,6 +6841,7 @@ public:
             grid.reset();
         }
         auto h0 = Persistence::getH0(distances, threshold, histogram);
+        bool withheld = withhold(distances.size(), h0, options, !distances.births.empty());
         bool rows = false;
         if (int pass = getActivePass(distances.size(), options, cycles, h0, rows))
         {
@@ -6152,7 +6850,7 @@ public:
             return checkEnd(runActive(pass, rows, distances.size(), std::move(h0), start, filtrationTime, cycles),
                             ended);
         }
-        if (isSparse(distances.size(), h0, options))
+        if (withheld || isSparse(distances.size(), h0, options))
         {
             distances.dropSquares();
             SparseGraph source(distances.size(), h0);
@@ -6171,6 +6869,7 @@ public:
         auto start = Clock::now();
         threshold = options.threshold.value_or(numeric_limits<double>::infinity());
         auto h0 = Persistence::getH0(numberOfVertices, std::move(edges), threshold);
+        withhold(numberOfVertices, h0, options, false);
         auto merged = Clock::now();
         if (timings)
         {
@@ -6194,6 +6893,36 @@ public:
     }
 
 private:
+    // the edges a pass past h2 needs, withheld or moved later; the h2 pass with its stars is cheaper
+    // than withholding (torus4 500: 0.08 s against 0.73 s to withhold); vertex births change which edges come with a
+    // vertex, and cycle representatives would change, so both keep every edge; the planes are three bits a
+    // pair, so a cloud of more vertices keeps them too
+    static bool withhold(int n, H0Result &h0, const Options &options, bool born)
+    {
+#if defined(HOMOLOGY_NO_WITHHOLD)
+        return false;
+#endif
+        if (min(options.max_dim, n - 1) < 3 || options.want_cycles || born || n > WITHHOLD_VERTICES ||
+            h0.candidates.empty() || h0.candidates.size() >= static_cast<size_t>(numeric_limits<int>::max()))
+        {
+            return false;
+        }
+        size_t edges = h0.candidates.size() + h0.merges.size();
+        EdgeWithholding withholding(n);
+        int64_t held = withholding.run(h0);
+        if (withholding.getGivenUp())
+        {
+            cout << "Withholding gave up after " << withholding.getGivenUp() << " of " << edges << " edges" << endl;
+        }
+        else
+        {
+            cout << "Withheld " << held << " of " << edges << " edges, " << withholding.getReturned()
+                 << " came back later" << endl;
+        }
+        // an unchanged filtration may still take the dense path
+        return withholding.isChanged();
+    }
+
     // a cloud asked for h2 or h3 has the end of section 1.21 when its grid bounds the cover, as for the h1 end, which
     // a run with cycles keeps out of too
     static bool hasHigherEnd(const PointDistances &distances, const Options &options, vector<Cycle> *cycles)
