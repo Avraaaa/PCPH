@@ -497,13 +497,35 @@ private:
             {
                 return row;
             }
-            // older libc++ has no floating-point from_chars; strtod also reads hexadecimal, which streams did not
-            char *end;
-            double value = strtod(next, &end);
-            if (end == next || !isfinite(value) || any_of(next, static_cast<const char *>(end), [](char c)
-                                                         {
-                                                             return c == 'x' || c == 'X';
-                                                         }))
+            double value = 0.0;
+            const char *end = next;
+#if defined(__cpp_lib_to_chars)
+            // under mingw strtod took most of a run on clouds of 673 coordinates, ten times what from_chars takes
+            // and what from_chars refuses, a leading plus or a value out of range, still goes to
+            // strtod, so every number reads to the same bits as before in the c locale and the default rounding,
+            // which main never changes
+            auto parsed = from_chars(next, last, value);
+            if (parsed.ec == errc{})
+            {
+                end = parsed.ptr;
+            }
+#endif
+            if (end == next)
+            {
+                // older libc++ has no floating-point from_chars; strtod also reads hexadecimal, which streams did
+                // not
+                char *stop;
+                value = strtod(next, &stop);
+                end = stop;
+                if (any_of(next, end, [](char c)
+                           {
+                               return c == 'x' || c == 'X';
+                           }))
+                {
+                    throw invalid_argument("invalid number");
+                }
+            }
+            if (end == next || !isfinite(value))
             {
                 throw invalid_argument("invalid number");
             }
@@ -547,7 +569,45 @@ public:
     // what the input holds while the edges stream
     size_t getBytes() const
     {
-        return (coords.capacity() + births.capacity()) * sizeof(double);
+        return (coords.capacity() + births.capacity() + squares.capacity()) * sizeof(double);
+    }
+
+    // a cloud of few points and many coordinates computed every distance once for the radius, once for the count
+    // and once for the fill, at hundreds of steps a pair; when the squared lengths take at most
+    // twice the coordinates' memory, (n - 1) / 2 <= 2d, they are kept from one pass, with the same bits
+    void keepSquares()
+    {
+        size_t n = number_of_vertices;
+        if (n < 2 || n > 4 * dimension + 1)
+        {
+            return;
+        }
+        vector<double> kept;
+        kept.reserve(n * (n - 1) / 2);
+        vector<double> row;
+        for (int i = 0; i < number_of_vertices; i++)
+        {
+            getSquaredRow(i, row);
+            kept.insert(kept.end(), row.begin(), row.end());
+        }
+        squares = std::move(kept);
+    }
+
+    void dropSquares()
+    {
+        vector<double>().swap(squares);
+    }
+
+    // the kept squares as lengths, which leaves none kept
+    vector<double> takeLengths()
+    {
+        vector<double> lengths;
+        lengths.swap(squares);
+        for (double &value : lengths)
+        {
+            value = sqrt(value);
+        }
+        return lengths;
     }
 
     double get(int i, int) const
@@ -594,6 +654,44 @@ public:
         return sqrt(*min_element(largest.begin(), largest.end()));
     }
 
+    // idea from: Takes and Kosters (2013), eccentricity bounds for the exact radius of a graph
+    // the enclosing radius from a few full rows, to the bit getRadius's, with no triangle inequality: a landmark f
+    // bounds every eccentricity from below, Q(i, f) <= e(i), and a candidate's full row bounds the radius from
+    // above; the candidate is the lowest bound, its farthest point the next landmark, which lifts its bound to its
+    // eccentricity, so no candidate comes twice; it reads only those rows, so the caller must know
+    // every square is finite (PointGrid::isSafe); nothing once budget candidates leave the bounds apart
+    optional<double> getRadiusByLandmarks(int budget) const
+    {
+        int n = number_of_vertices;
+        if (n == 0)
+        {
+            return 0.0;
+        }
+        vector<double> lower(n, 0.0);
+        vector<double> row;
+        double upper = numeric_limits<double>::infinity();
+        for (int round = 0;; round++)
+        {
+            int c = static_cast<int>(min_element(lower.begin(), lower.end()) - lower.begin());
+            if (lower[c] >= upper)
+            {
+                return sqrt(upper);
+            }
+            if (round == budget)
+            {
+                return nullopt;
+            }
+            getFullRow(c, row);
+            int f = static_cast<int>(max_element(row.begin(), row.end()) - row.begin());
+            upper = min(upper, row[f]);
+            getFullRow(f, row);
+            for (int i = 0; i < n; i++)
+            {
+                lower[i] = max(lower[i], row[i]);
+            }
+        }
+    }
+
     // keys order the pairs as the distances do, and are cheaper: here the squared distances, whose square
     // root, correctly rounded, never decreases
     const double *getKeyRow(int i, vector<double> &row) const
@@ -634,9 +732,44 @@ private:
     int number_of_vertices;
     size_t dimension;
     vector<double> coords;
+    // row i of the squared lengths starts at i (i - 1) / 2, or empty (keepSquares)
+    vector<double> squares;
+
+    // the squared lengths from c to every vertex, 0 at c: each entry is the one getSquaredRow gives in the row of
+    // the later end, the same differences summed in the same order
+    void getFullRow(int c, vector<double> &row) const
+    {
+        row.assign(number_of_vertices, 0.0);
+        for (size_t k = 0; k < dimension; k++)
+        {
+            const double *values = &coords[k * number_of_vertices];
+            double own = values[c];
+            for (int j = 0; j < c; j++)
+            {
+                row[j] = addSquare(row[j], values[j] - own);
+            }
+            for (int j = c + 1; j < number_of_vertices; j++)
+            {
+                row[j] = addSquare(row[j], own - values[j]);
+            }
+        }
+        for (double value : row)
+        {
+            if (!isfinite(value))
+            {
+                throw invalid_argument("invalid distance");
+            }
+        }
+    }
 
     void getSquaredRow(int i, vector<double> &row) const
     {
+        if (!squares.empty())
+        {
+            auto first = squares.begin() + static_cast<size_t>(i) * (i - 1) / 2;
+            row.assign(first, first + i);
+            return;
+        }
         row.assign(i, 0.0);
         for (size_t k = 0; k < dimension; k++)
         {
@@ -1235,6 +1368,21 @@ public:
             const double *row = source.getRow(i, buffer);
             copy(row, row + i, distanceMatrix.distances.begin() + rowStart(i));
         }
+        return distanceMatrix;
+    }
+
+    // kept squared lengths become the matrix in place rather than a second triangle beside them; their roots
+    // are getRow's, so the bits agree
+    static DistanceMatrix fromSquares(PointDistances &source)
+    {
+        vector<double> lengths = source.takeLengths();
+        if (lengths.empty())
+        {
+            return fromRows(source);
+        }
+        DistanceMatrix distanceMatrix(0);
+        distanceMatrix.number_of_vertices = source.size();
+        distanceMatrix.distances = std::move(lengths);
         return distanceMatrix;
     }
 
@@ -5249,6 +5397,13 @@ class Coboundary
 #else
     static constexpr size_t STREAM_EDGES = numeric_limits<int>::max();
 #endif
+    // candidates the landmark radius tries before the pass over all pairs: the Stanford scans took 5 or 6; a test
+    // build lowers it, so that the fallback runs
+#if defined(HOMOLOGY_RADIUS_ROUNDS)
+    static constexpr int RADIUS_ROUNDS = HOMOLOGY_RADIUS_ROUNDS;
+#else
+    static constexpr int RADIUS_ROUNDS = 64;
+#endif
     // the sort's spare buffer and its counts, each freed before it grows, so never held twice
     static constexpr size_t SORT_SPARE_BYTES = Persistence::SORT_SPARE_EDGES * sizeof(pair<double, int64_t>) +
                                                (Persistence::SORT_SPARE_EDGES / 16 + 1) * sizeof(size_t);
@@ -5309,13 +5464,20 @@ public:
         {
             return reduction(DistanceMatrix::fromRows(distances), options, threshold, filtrationTime, cycles);
         }
+        // a memory budget trades time for memory, and its planner counts the input before the slabs
+        if (!options.memory_budget)
+        {
+            distances.keepSquares();
+        }
         optional<PointGrid> grid;
         double cutoff = numeric_limits<double>::infinity();
         auto stream = [&](optional<EdgeHistogram> histogram, optional<EdgeHistogram> prefix)
         {
             return streamActive(distances, threshold, std::move(histogram), std::move(prefix), std::move(grid),
-                                cutoff, options, getPointBytes(points), start, filtrationTime, cycles, []()
+                                cutoff, options, getPointBytes(points), start, filtrationTime, cycles, [&distances]()
                                 {
+                                    // read after the last slab only through the coordinates, if at all
+                                    distances.dropSquares();
                                 });
         };
         // the edges up to the certified end, from the grid; ranks are ints, so a prefix of 2^31 edges or more is
@@ -5368,7 +5530,7 @@ public:
         }
         else
         {
-            threshold = distances.getRadius();
+            threshold = getRadius(distances, early);
             cout << "Enclosing radius " << threshold << endl;
             // the bound may fall short of the radius, which can still certify
             if (grid)
@@ -5432,15 +5594,18 @@ public:
         bool rows = false;
         if (int pass = getActivePass(distances.size(), options, cycles, h0, rows))
         {
+            // these two paths read only the edges, so kept squares go before them
+            distances.dropSquares();
             return runActive(pass, rows, distances.size(), std::move(h0), start, filtrationTime, cycles);
         }
         if (isSparse(distances.size(), h0, options))
         {
+            distances.dropSquares();
             SparseGraph source(distances.size(), h0);
             return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
         }
         // the matrix rows come from the same getRow as the edges, so the two agree to the bit
-        auto distanceMatrix = DistanceMatrix::fromRows(distances);
+        auto distanceMatrix = DistanceMatrix::fromSquares(distances);
         DenseRips source(distanceMatrix, threshold);
         return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
     }
@@ -5554,6 +5719,20 @@ private:
             return rows ? 2 : 0;
         }
         return lastDim;
+    }
+
+    // the enclosing radius from a few rows on a cloud whose squares are all finite, or from every pair, which
+    // checks each one
+    static double getRadius(const PointDistances &distances, bool safe)
+    {
+        if (safe)
+        {
+            if (auto radius = distances.getRadiusByLandmarks(RADIUS_ROUNDS))
+            {
+                return *radius;
+            }
+        }
+        return distances.getRadius();
     }
 
     // the most edges one slab holds: the default cap, or what a memory budget leaves once the input (and held,
@@ -5896,7 +6075,7 @@ private:
                         // the radius, which a certified prefix put off: its threshold was a bound of it
                         if (!histogram && !options.threshold)
                         {
-                            threshold = distances.getRadius();
+                            threshold = getRadius(distances, PointGrid::isSafe(distances));
                             cout << "Enclosing radius " << threshold << endl;
                         }
                         // only the edges past those taken, so that the prefix is not filled and sorted again
