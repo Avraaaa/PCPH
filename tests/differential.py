@@ -8,7 +8,11 @@ Usage: uv run tests/differential.py [cases] [seed]   (after uv run bench/build.p
 Runs in a temporary directory. Integer distances keep the comparison with Ripser's
 float values exact and produce many ties, which is where pairing bugs hide.
 """
-import collections, itertools, math, os, random, re, subprocess, sys, tempfile
+import collections, ctypes, itertools, math, os, random, re, subprocess, sys, tempfile
+
+# a crash ends with an exit code, not a Windows dialog that waits for a click; child processes inherit the mode
+if os.name == 'nt':
+    ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, 'build')
@@ -20,6 +24,8 @@ DENSE = os.environ.get('PH_CLI_DENSE', os.path.join(BUILD, 'ph_cli_check_dense.e
 ROWS = os.environ.get('PH_CLI_ROWS', os.path.join(BUILD, 'ph_cli_check_rows.exe'))
 # processes the triangles the h2 pass masks, and stops if one of them changes the reduction
 SHADOW = os.environ.get('PH_CLI_SHADOW', os.path.join(BUILD, 'ph_cli_check_shadow.exe'))
+# every homology pass through the general one, its masks checked
+GENERAL = os.environ.get('PH_CLI_GENERAL', os.path.join(BUILD, 'ph_cli_check_general.exe'))
 # the budget check needs the checked build's slab cap of 64 edges, whatever PH_CLI names
 CAPPED = os.environ.get('PH_CLI_CAPPED', os.path.join(BUILD, 'ph_cli_check.exe'))
 # the capped build with a whole stream limited to 2,000 edges
@@ -81,6 +87,10 @@ def run(args, cwd):
 def makeCase(rng):
     n = rng.randint(3, 22)
     maxDim = rng.randint(1, 3)
+    # a quarter to h4, h5 or h6, the general pass, on few enough points for the oracle
+    if rng.random() < 0.25:
+        maxDim = rng.randint(4, 6)
+        n = min(n, 14)
     kind = rng.choice(['points', 'distance', 'distance'])
     if kind == 'points':
         dim = rng.randint(1, 4)
@@ -413,7 +423,169 @@ def checkMasks():
         joined = lambda i, j, clique=clique, low=low: {i, j} <= clique or (i < low and j < low and (i - j) % 2 == 1)
         cases.append((f'masked across the word at {low + 1}', matrix(low + 4, lambda i, j, joined=joined: 1 if joined(i, j) else 10),
                       ['--maxdim', '2', '--threshold', '1']))
+    # the h3 pass masks tetrahedra through two opposite edges: K5, where 3421 is
+    # masked; a cross-polytope on 1 to 8 coned from 0, where at 18 the tetrahedron 1678 has no active tetrahedron
+    # on 18 but one on 67, which carries the class [1, 1.5) and must not be masked; an octahedron on 1 to 6 whose
+    # last face holds a live h2 class below the masked 4567; and complete graphs across the word boundary
+    def crossCone(i, j):
+        pair = {i, j}
+        if 0 in pair:
+            return 1.25 if pair - {0} <= {1, 2, 6, 7, 8} else 2
+        if pair == {1, 8}:
+            return 1.5
+        return 2 if pair in ({2, 5}, {3, 6}, {4, 7}) else 1
+    def octahedronCone(i, j):
+        pair = {i, j}
+        if pair in ({0, 4}, {0, 5}, {0, 6}, {0, 7}, {4, 7}, {5, 7}):
+            return 1.25
+        if pair == {6, 7}:
+            return 1.5
+        if pair <= {1, 2, 3, 4, 5, 6}:
+            return 2 if pair in ({1, 6}, {2, 5}, {3, 4}) else 1
+        return 2
+    cases.append(('K5 at h3', matrix(5, lambda i, j: 1), ['--maxdim', '3']))
+    # whole h2 stars skipped, each run with stars of any size in the checked builds:
+    # the earlier link of uv (vertices 0, 1) is the path 2 - 4 - 3, so the triangle on 3 is born with no earlier
+    # witness and dies within the star; the same link in two components, joined only by its last vertex 5 (never
+    # coverable, so not skipped); and a live h2 class (an octahedron on 2 to 7) outside the link of a later edge
+    def pathLink(i, j):
+        pair = {i, j}
+        if pair == {0, 1}:
+            return 1.5
+        if pair == {2, 3}:
+            return 2
+        return 1 if pair & {0, 1} or pair in ({2, 4}, {3, 4}) else 3
+    def twoParts(i, j):
+        pair = {i, j}
+        if pair == {0, 1}:
+            return 2
+        if pair & {0, 1}:
+            return 1
+        return 1.5 if pair in ({2, 3}, {4, 5}, {3, 5}) else 3
+    def liveOutside(i, j):
+        pair = {i, j}
+        if pair <= {2, 3, 4, 5, 6, 7}:
+            return 3 if pair in ({2, 3}, {4, 5}, {6, 7}) else 1
+        if pair == {0, 1}:
+            return 2
+        return 1 if pair - {0, 1} <= {8, 9, 10} else 4
+    cases.append(('a path link, h2', matrix(5, pathLink), ['--maxdim', '2', '--threshold', '1.5']))
+    cases.append(('a link joined by its last vertex, h2', matrix(6, twoParts), ['--maxdim', '2', '--threshold', '2']))
+    cases.append(('a live class outside the link, h2', matrix(11, liveOutside), ['--maxdim', '2', '--threshold', '2']))
+    for n in (63, 65, 129):
+        cases.append((f'equal lengths, stars, {n}', matrix(n, lambda i, j: 1), ['--maxdim', '2']))
+    cases.append(('cross-polytope coned, h3', matrix(9, crossCone), ['--maxdim', '3', '--threshold', '1.5']))
+    cases.append(('octahedron coned, h3', matrix(8, octahedronCone), ['--maxdim', '3']))
+    # in K68 the edge (66, 67) with w = 65 masks z = 64, in the second word; the build without stars must mask
+    # exactly as many as when this was written, so a mask lost past the first word shows (the others skip its stars)
+    for n in (6, 68):
+        cases.append((f'equal lengths at h3, {n}', matrix(n, lambda i, j: 1), ['--maxdim', '3']))
+    # whole h3 stars: the path link 0 - 2 - 1 of uv at h3 (skipped); a wheel, the
+    # 4-cycle 0..3 coned by 4, as the link of 56 (a cone: skipped); a coned octahedron (rim 0..5, apex 6) as the link
+    # of 78, whose star has temporary h4 work; links that must not be skipped and kill a bar: a 4-cycle (an h2 bar)
+    # and an octahedron (an h3 bar); a closed flag 2-sphere with a pendant vertex, where the guard on live h2 sets
+    # refuses; and complete graphs with stars across the word boundary
+    def wheel(i, j):
+        pair = {i, j}
+        if pair == {5, 6}:
+            return 1.5
+        if pair & {5, 6}:
+            return 1
+        return 1 if 4 in pair or pair in ({0, 1}, {1, 2}, {2, 3}, {0, 3}) else 3
+    def conedOctahedron(i, j):
+        pair = {i, j}
+        if pair == {7, 8}:
+            return 1.5
+        if pair & {7, 8} or 6 in pair:
+            return 1
+        return 3 if pair in ({0, 1}, {2, 3}, {4, 5}) else 1
+    def suspended(i, j, rim):
+        # the link rim on 0 .. rim - 1 (a 4-cycle or an octahedron), with u = rim and v = rim + 1 joined to all of it
+        pair = {i, j}
+        if pair == {rim, rim + 1}:
+            return 1.5
+        if pair & {rim, rim + 1}:
+            return 1
+        if rim == 4:
+            return 1 if pair in ({0, 1}, {1, 2}, {2, 3}, {0, 3}) else 3
+        return 3 if pair in ({0, 1}, {2, 3}, {4, 5}) else 1
+    def pendantSphere(i, j):
+        # an octahedron 0..5 (opposite pairs long) closed by its last edge 04 at 1.1; 6 joined to 0 at 1.2, 6 and 4
+        # at 1.5, so at edge 46 the link is {0} and the side 04 lies on the live h2 class
+        pair = {i, j}
+        if pair in ({0, 1}, {2, 3}, {4, 5}):
+            return 3
+        if pair == {0, 4}:
+            return 1.1
+        if pair == {0, 6}:
+            return 1.2
+        if pair == {4, 6}:
+            return 1.5
+        return 3 if 6 in pair else 1
+    cases.append(('a path link, h3 stars', matrix(5, pathLink), ['--maxdim', '3', '--threshold', '1.5']))
+    cases.append(('a wheel link, h3 stars', matrix(7, wheel), ['--maxdim', '3', '--threshold', '1.5']))
+    cases.append(('a coned octahedron link, h3 stars', matrix(9, conedOctahedron), ['--maxdim', '3', '--threshold', '1.5']))
+    cases.append(('a 4-cycle link, h3', matrix(6, lambda i, j: suspended(i, j, 4)), ['--maxdim', '3', '--threshold', '1.5']))
+    cases.append(('an octahedron link, h3', matrix(8, lambda i, j: suspended(i, j, 6)), ['--maxdim', '3', '--threshold', '1.5']))
+    cases.append(('a pendant on a sphere, h3', matrix(7, pendantSphere), ['--maxdim', '3', '--threshold', '1.5']))
+    for n in (20, 70):
+        cases.append((f'complete graph, h3 stars, {n}', matrix(n, lambda i, j: 1), ['--maxdim', '3']))
+    # withheld edges: a = 0, b = 1, c = 2, d = 3, e = 4 with ac, bc, ad, be, de, ab, bd
+    # at 1 to 7; ab is withheld at 6 (its link is c) and must come back at 7, when bd makes its link c, d, or the
+    # cycle a c b d a would outlive [5, 7); then ab and bd tied at 6
+    def cascade(tied):
+        lengths = {(0, 2): 1, (1, 2): 2, (0, 3): 3, (1, 4): 4, (3, 4): 5, (0, 1): 6, (1, 3): 6 if tied else 7}
+        return lambda i, j: lengths.get((min(i, j), max(i, j)), 9)
+    cases.append(("withheld, cascade", matrix(5, cascade(False)), ['--maxdim', '3', '--threshold', '8']))
+    cases.append(("withheld, cascade tied", matrix(5, cascade(True)), ['--maxdim', '3', '--threshold', '8']))
+    # integer grids, all ties: 3^5 comes back more than it withholds and gives up at 4,096 candidates, after some
+    # edges came back, which must go back to their own lengths; 5^3 keeps withholding
+    for m, d in ((3, 5), (5, 3)):
+        lattice = list(itertools.product(range(m), repeat=d))
+        cases.append((f'withheld, grid {m}^{d}', matrix(len(lattice), lambda i, j: math.dist(lattice[i], lattice[j])),
+                      ['--maxdim', '3']))
+    # a cloud that gives up at 8,192 candidates after edges came back at later lengths, which giving up must put
+    # back (the grid's edges come back at their own length, so it cannot tell)
+    far = random.Random(48)
+    cloud = [[far.gauss(0, 1) for _ in range(64)] for _ in range(200)]
+    cases.append(('withheld, 200 points in R64', matrix(200, lambda i, j: math.dist(cloud[i], cloud[j])),
+                  ['--maxdim', '3']))
+    # the general pass past h3: the boundary of a cross-polytope of dimension m + 1 is an m-sphere,
+    # [1, 2) in degree m, with vertices i and i + m + 1 opposite; coned from 0 at 1.25 over part of it, with one
+    # opposite pair at 1.5, as the h3 fixture above, so that live top classes seed the steps and masks
+    def cross(m, coned):
+        k = m + 1
+        def length(i, j):
+            if coned and 0 in (i, j):
+                return 1.25 if max(i, j) in {1, 1 + k, 2, 3, 3 + k} else 2
+            a, b = sorted((i - coned, j - coned))
+            if b - a == k:
+                return 1.5 if a == 0 and coned else 2
+            return 1
+        return matrix(2 * k + coned, length)
+    for m in (4, 5):
+        cases.append((f'general, cross-polytope S{m}', cross(m, 0), ['--maxdim', str(m)]))
+        cases.append((f'general, cross-polytope S{m} coned', cross(m, 1), ['--maxdim', str(m), '--threshold', '1.5']))
+    # at 1 the opposite pairs are absent, so there is no 6-simplex at all and nothing to mask (at the default
+    # threshold of 2 every pair is joined)
+    cases.append(('general, cross-polytope S4 to h6, no masks', cross(4, 0), ['--maxdim', '6', '--threshold', '1']))
+    cases.append(('general, complete graph 12 to h5', matrix(12, lambda i, j: 1), ['--maxdim', '5']))
+    # clouds to h4 and h5, where every degree runs through cohomology on the withheld graph
+    spread = random.Random(48)
+    for n, dim, top in ((14, 6, 5), (18, 4, 4), (24, 16, 4)):
+        points = [[spread.gauss(0, 1) for _ in range(dim)] for _ in range(n)]
+        cases.append((f'withheld, {n} points in R{dim} to h{top}',
+                      matrix(n, lambda i, j: math.dist(points[i], points[j])), ['--maxdim', str(top)]))
     problems = []
+    # stars skipped by the checked build and its shadow at 1.5, and by the checked build at 1.4: the skips take the
+    # edge at 1.5, the refusals (a cycle, a sphere, a live h2 set on a side) do not
+    # (the shadow, which withholds no edge, at 1.5 and at 1.4)
+    starsAtH3 = {'a path link, h3 stars': [1, 0], 'a wheel link, h3 stars': [7, 6],
+                 'a coned octahedron link, h3 stars': [1, 0], 'a 4-cycle link, h3': [4, 4],
+                 'an octahedron link, h3': [0, 0], 'a pendant on a sphere, h3': [2, 2]}
+    def starCount(text):
+        found = re.search(r'Skipped (\d+) stars', text)
+        return int(found.group(1)) if found else 0
     with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
         data = os.path.join(work, 'input.txt')
         for name, text, given in cases:
@@ -426,13 +598,54 @@ def checkMasks():
             shadow = run([SHADOW, data] + given, work)
             if found != expected or bars(os.path.join(work, 'all_intervals')) != expected:
                 problems.append(f'{name}: bars differ from the dense path')
-            elif name.startswith('equal') and ('Masked' not in out or 'Masked' not in shadow):
+                continue
+            general = run([GENERAL, data] + given, work)
+            if bars(os.path.join(work, 'all_intervals')) != expected:
+                problems.append(f'{name}: the general pass differs from the dense path')
+            elif name.startswith('general') and ('Masked' in general) != ('no masks' not in name):
+                problems.append(f'{name}: the general pass masked {"something" if "Masked" in general else "nothing"}')
+            elif name.startswith('equal lengths, ') and ('Masked' not in out or 'Masked' not in shadow):
                 problems.append(f'{name}: nothing was masked')
             elif name.startswith('masked across') and ('Masked 1 triangles' not in out or
                                                        'Masked 1 triangles' not in shadow):
                 problems.append(f'{name}: expected exactly one masked triangle')
-            elif name.startswith('cross') and 'Masked' in out:
+            elif name.startswith('cross') and 'triangles' in out:
                 problems.append(f'{name}: the h3 pass masked a triangle')
+            elif name == 'a path link, h2' and ('Masked 2 triangles' not in out or
+                                                       'Masked 2 triangles' not in shadow):
+                # only the star of 01 is skipped, its two triangles past the first
+                problems.append(f'{name}: not the two triangles of the star of 01')
+            elif name.startswith(('a path link, h2', 'equal lengths, stars')) and ('stars' not in out or
+                                                                               'stars' not in shadow):
+                problems.append(f'{name}: no star was skipped')
+            elif name.startswith(('K5', 'equal lengths at h3')) and \
+                    'tetrahedra' not in run([ROWS, data] + given, work):
+                # the build without stars: the others skip these stars whole
+                problems.append(f'{name}: no tetrahedron was masked')
+            elif name.endswith('h3, 68') and 'Masked 766480 tetrahedra' not in run([ROWS, data] + given, work):
+                problems.append(f'{name}: not the 766,480 masked tetrahedra of K68 without stars')
+            elif name in starsAtH3:
+                # the stars skipped at 1.5 and at 1.4, so that the edge at 1.5 is skipped or refused itself
+                low = [x if x != '1.5' else '1.4' for x in given]
+                counts = [starCount(text) for text in (shadow, run([SHADOW, data] + low, work))]
+                if counts != starsAtH3[name]:
+                    problems.append(f'{name}: stars skipped {counts}, not {starsAtH3[name]}')
+                elif 'link, h3' in name and not name.endswith('stars') and \
+                        not any(death == 1.5 for (dim, _, death) in found):
+                    problems.append(f'{name}: the edge at 1.5 killed no bar')
+            elif name.startswith("withheld, cascade") and 'Withheld 0 of 7 edges, 1 came back later' not in out:
+                # ab withheld at 6 and back at 7, or at 6 when tied: the bars alone would pass with nothing withheld
+                problems.append(f'{name}: ab was not withheld and brought back')
+            elif name == 'withheld, 200 points in R64' and 'gave up after 8192' not in out:
+                problems.append(f'{name}: withholding did not give up')
+            elif name == 'withheld, grid 3^5' and 'gave up after 4096' not in out:
+                problems.append(f'{name}: withholding did not give up')
+            elif name == 'withheld, grid 5^3' and 'Withheld' not in out:
+                problems.append(f'{name}: withholding gave up')
+            elif name.startswith('withheld') and 'Withheld' not in out and 'gave up' not in out:
+                problems.append(f'{name}: no edge was considered for withholding')
+            elif name.startswith('complete graph, h3 stars') and 'stars' not in shadow:
+                problems.append(f'{name}: no h3 star was skipped')
     return f'{len(cases)} mask cases, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
 
 
@@ -477,6 +690,8 @@ def main():
             rows = bars(os.path.join(work, 'all_intervals'))
             run([SHADOW, data] + options + extra, work)
             shadow = bars(os.path.join(work, 'all_intervals'))
+            run([GENERAL, data] + options + extra, work)
+            general = bars(os.path.join(work, 'all_intervals'))
             # the default build may take either path, so compare cycles from builds forced each way
             run([DENSE, data] + options + extra + cycles, work)
             dense = bars(os.path.join(work, 'all_intervals'))
@@ -495,6 +710,8 @@ def main():
                 problem = f'rows and boundary differ: {sorted((rows - oracle).items())} vs {sorted((oracle - rows).items())}'
             elif shadow != oracle:
                 problem = f'shadow and boundary differ: {sorted((shadow - oracle).items())} vs {sorted((oracle - shadow).items())}'
+            elif general != oracle:
+                problem = f'general and boundary differ: {sorted((general - oracle).items())} vs {sorted((oracle - general).items())}'
             elif dense != oracle:
                 problem = f'dense and boundary differ: {sorted((dense - oracle).items())} vs {sorted((oracle - dense).items())}'
             elif sparse != oracle:

@@ -15,6 +15,7 @@ SOURCE = os.path.join(ROOT, 'src', 'homology.cpp')
 RIPSER = os.path.join(ROOT, 'external', 'competitors', 'ripser', 'ripser.cpp')
 REDZED = os.path.join(ROOT, 'external', 'competitors', 'redzed', 'python', 'cpp', 'redzed.cpp')
 # optional: Koyama, Memoli, Robins and Turner's H1-only code, built when its header libraries are present
+PERSEUS = os.path.join(ROOT, 'external', 'competitors', 'perseus')
 FAST = ['-O3', '-march=native', '-DNDEBUG', '-static']
 # MinGW GCC has no AddressSanitizer: trap on undefined behaviour and check container bounds instead; a float
 # converted to an integer it cannot hold is not in -fsanitize=undefined, so it is named
@@ -38,21 +39,43 @@ for source, repository in ((RIPSER, 'Ripser/ripser as ripser'), (REDZED, 'nkersh
 os.makedirs(OUT, exist_ok=True)
 compile('c++20', FAST, SOURCE, 'ph_cli')
 # slabs of a few edges, so that every test input streams its h1 pass through many of them
-compile('c++20', CHECK + ['-DHOMOLOGY_SLAB_EDGES=64', '-DHOMOLOGY_H1_LISTS'], SOURCE, 'ph_cli_check')
+compile('c++20', CHECK + ['-DHOMOLOGY_SLAB_EDGES=64', '-DHOMOLOGY_H1_LISTS', '-DHOMOLOGY_STAR_MIN=1'], SOURCE,
+        'ph_cli_check')
 # the same with a whole stream limited to 2,000 edges, so that small clouds start a trial past the rank limit, and
 # a landmark radius allowed one candidate, so that it falls back to the pass over all pairs
 compile('c++20', CHECK + ['-DHOMOLOGY_SLAB_EDGES=64', '-DHOMOLOGY_H1_LISTS', '-DHOMOLOGY_STREAM_EDGES=2000',
                           '-DHOMOLOGY_RADIUS_ROUNDS=1'], SOURCE, 'ph_cli_check_ranks')
-# the masked h2 triangles processed after all, each checked to change nothing
-compile('c++20', CHECK + ['-DHOMOLOGY_SHADOW_SKIP'], SOURCE, 'ph_cli_check_shadow')
-# every h2 homology pass on the neighbour rows instead of the bit planes
-compile('c++20', CHECK + ['-DHOMOLOGY_ACTIVE_ROWS'], SOURCE, 'ph_cli_check_rows')
+# the masked h2 triangles and skipped h2 stars processed after all, each checked to change nothing,
+# with stars of any size; no edge withheld, so that the passes see whole graphs
+compile('c++20', CHECK + ['-DHOMOLOGY_SHADOW_SKIP', '-DHOMOLOGY_STAR_MIN=1', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
+        'ph_cli_check_shadow')
+# every h2 homology pass on the neighbour rows instead of the bit planes, and no star skipped in the h3 pass, so that
+# the tests see its ordinary path and its masks
+compile('c++20', CHECK + ['-DHOMOLOGY_ACTIVE_ROWS', '-DHOMOLOGY_NO_STARS', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
+        'ph_cli_check_rows')
+# every homology pass, h1 to h3 included, through the general one, its masked simplices processed after all and
+# each checked to change nothing, on whole graphs, as ph_cli_check runs it on withheld ones from h4 up
+compile('c++20', CHECK + ['-DHOMOLOGY_GENERAL_ALL', '-DHOMOLOGY_SHADOW_SKIP', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
+        'ph_cli_check_general')
 # the h1 slabs against a plain sort, for every cap
 compile('c++20', CHECK, os.path.join(ROOT, 'tests', 'slabs.cpp'), 'test_slabs')
-# the forced builds keep testing cohomology on inputs the default build sends to the active passes
+# the forced builds keep testing cohomology on inputs the default build sends to the active passes; the sparse one
+# withholds edges, the dense one, whose matrix would read the old lengths, does not
 compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_SPARSE', '-DHOMOLOGY_NO_ACTIVE'], SOURCE, 'ph_cli_check_sparse')
-compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_DENSE', '-DHOMOLOGY_NO_ACTIVE'], SOURCE, 'ph_cli_check_dense')
+compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_DENSE', '-DHOMOLOGY_NO_ACTIVE', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
+        'ph_cli_check_dense')
 compile('c++11', FAST, RIPSER, 'ripser')
 # psapi is only for redzed's own --timing report
 compile('c++17', FAST, REDZED, 'redzed', ['-lpsapi'])
+perseusSource = os.path.join(PERSEUS, 'src', 'perseus.cpp')
+if os.path.exists(perseusSource):
+    # its Makefile's flags, static; two and a half minutes, so only when its sources are newer than the binary
+    target = os.path.join(OUT, 'perseus.exe')
+    sources = [perseusSource] + [os.path.join(PERSEUS, 'include', 'perseus', name)
+                                 for name in os.listdir(os.path.join(PERSEUS, 'include', 'perseus'))]
+    if not os.path.exists(target) or max(map(os.path.getmtime, sources)) > os.path.getmtime(target):
+        compile('c++17', ['-O3', '-march=native', '-static', '-pthread', f'-I{os.path.join(PERSEUS, "include")}'],
+                perseusSource, 'perseus')
+else:
+    print('skipped perseus: clone viditnanda/perseus into external/competitors/perseus')
 print(f'built into {OUT}')
