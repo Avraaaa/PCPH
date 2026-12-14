@@ -227,6 +227,8 @@ public:
     // (value, edge index) pairs, the dimension-one columns as they are, so no copy is needed
     vector<pair<double, int64_t>> candidates;
     vector<H0Merge> merges;
+    // the edges withholding started from, or 0 if it did not run
+    size_t withheld_from = 0;
 };
 
 class BinomialTable
@@ -4223,6 +4225,11 @@ protected:
     // the h3 pass, which needs every triangle
     const vector<uint64_t> *skip_listed = nullptr;
     int64_t masked = 0;
+    // for the h2 mask, from the current third vertex's word on: the earlier neighbours of every third vertex
+    // processed so far in the star (witnessed), and of those whose triangle was listed (obstructed), which the
+    // h2 pass reports in listed_last
+    vector<uint64_t> witnessed, obstructed;
+    bool listed_last = false;
     // the h2 pass's whole stars skipped past their first triangle, and its scratch rows
     // a smaller star costs the triangle loop less than the cover; the checked builds lower it, so that small test
     // inputs skip stars too
@@ -4239,6 +4246,8 @@ protected:
     static constexpr int STAR_PASSES = 8;
     int64_t stars = 0;
     vector<uint64_t> star_link, star_reached;
+    // the apex of the last cone link at each vertex, a hint for the next
+    vector<int> star_apex;
     // planes of edges that a live class touches, which no side uw, vw of a skipped star may hold: the h2 pass's
     // listed edges; the h3 pass's edges of live h2 sets and of active tetrahedra; none, no stars
     vector<const vector<uint64_t> *> star_guards;
@@ -4266,19 +4275,29 @@ protected:
 #endif
 
     // idea from: Bauer, Ripser (2021), apparent pairs, here found a word at a time
-    // the third vertices w in this word of common whose triangle (u, v, w) changes nothing: an h2
-    // birth, since x = uv is not fresh and no side is active in h1, that the tetrahedron with the anchor z < w
-    // kills at once, since zw is before x, no side is listed in h2 and so the triangle is still the singleton when
-    // step 2 finds a leftover; the flags are read now, so the mask holds only until a triangle that is not in it
-    uint64_t getIdentities(int u, int v, int anchor, int k, uint64_t common, bool fresh) const
+    // the third vertices w in this word of common whose triangle (u, v, w) changes nothing:
+    // with z < w an earlier third vertex and zw before x, the boundary of uvw is that of
+    // the processed uvz, uwz and vwz, so the h1 step finds nothing and uvw is born; no listed side uw, vw and no
+    // listed uvz' with z'w before x leaves step 1 no seed, so the triangle is still the singleton when step 2
+    // finds a leftover, z or another; the flags are read now, so the mask holds only until a triangle that is not
+    // in it
+    uint64_t getIdentities(int u, int v, int k, uint64_t common) const
     {
-        if (!skip_listed || fresh || getBit(active, u, v) || getBit(*skip_listed, u, v))
-        {
-            return 0;
-        }
         const vector<uint64_t> &listed = *skip_listed;
-        return common & getRow(before, anchor)[k] &
-               ~(getRow(active, u)[k] | getRow(active, v)[k] | getRow(listed, u)[k] | getRow(listed, v)[k]);
+        return common & witnessed[k] & ~(obstructed[k] | getRow(listed, u)[k] | getRow(listed, v)[k]);
+    }
+
+    // the third vertex w was processed: its earlier neighbours witness the later third vertices, and obstruct them
+    // too if its triangle was listed; the first one starts both rows, up to end, past the link's last word
+    void addWitness(int w, bool first, int end)
+    {
+        const uint64_t *rowW = getRow(before, w);
+        for (int k = w >> 6; k < end; k++)
+        {
+            uint64_t row = rowW[k];
+            witnessed[k] = first ? row : witnessed[k] | row;
+            obstructed[k] = (first ? 0 : obstructed[k]) | (listed_last ? row : 0);
+        }
     }
 
     // the earlier link C = before[u] & before[v] of a fresh
@@ -4324,8 +4343,19 @@ protected:
         }
         if (star_dismantled)
         {
-            // the anchor: the vertex of the link with the most neighbours in it, so that the apex of a cone is
-            // found at once
+            // a cone is dismantled at once, and the old anchor of most neighbours would be its first apex: the
+            // apex of the last cone at u or v is tried first, then the scan ends at the first apex (
+            // the grid's links are 99.3% cones, the first apex 77 of 330 vertices in)
+            for (int hint : {star_apex[u], star_apex[v]})
+            {
+                // membership from the rows of u and v: words of star_link before start are stale
+                if (hint >= 0 && getBit(before, u, hint) && getBit(before, v, hint) &&
+                    getLinkDegree(hint, start) == size - 1)
+                {
+                    return getCone(u, v, hint, start, size);
+                }
+            }
+            // the anchor: the vertex of the link with the most neighbours in it
             int64_t most = -1;
             int centre = first;
             for (int k = start; k < words; k++)
@@ -4333,11 +4363,10 @@ protected:
                 for (uint64_t bits = star_link[k]; bits; bits &= bits - 1)
                 {
                     int w = k * 64 + countr_zero(bits);
-                    const uint64_t *rowW = getRow(before, w);
-                    int64_t degree = 0;
-                    for (int j = start; j < words; j++)
+                    int64_t degree = getLinkDegree(w, start);
+                    if (degree == size - 1)
                     {
-                        degree += popcount(rowW[j] & star_link[j]);
+                        return getCone(u, v, w, start, size);
                     }
                     if (degree > most)
                     {
@@ -4377,6 +4406,46 @@ protected:
             anchor = next;
         }
         return 0;
+    }
+
+    int64_t getLinkDegree(int w, int start) const
+    {
+        const uint64_t *rowW = getRow(before, w);
+        int64_t degree = 0;
+        for (int k = start; k < words; k++)
+        {
+            degree += popcount(rowW[k] & star_link[k]);
+        }
+        return degree;
+    }
+
+    // the link of uv is a cone with this apex; remembered at both ends as the next hint
+    int64_t getCone(int u, int v, int apex, int start, int64_t size)
+    {
+#if !defined(NDEBUG)
+        // the old verdict, from the first vertex of most neighbours in the link, which must agree
+        assert(getBit(before, u, apex) && getBit(before, v, apex));
+        int64_t most = -1;
+        int centre = -1;
+        for (int k = start; k < words; k++)
+        {
+            for (uint64_t bits = star_link[k]; bits; bits &= bits - 1)
+            {
+                int w = k * 64 + countr_zero(bits);
+                int64_t degree = getLinkDegree(w, start);
+                if (degree > most)
+                {
+                    most = degree;
+                    centre = w;
+                }
+            }
+        }
+        assert(most == size - 1 && isDismantled(centre, start));
+#endif
+        (void)start;
+        star_apex[u] = apex;
+        star_apex[v] = apex;
+        return size;
     }
 
     // idea from: Boissonnat and Pritam (2020), edge domination, here grown into a dismantling:
@@ -4562,12 +4631,17 @@ protected:
 #endif
                 // the first third vertex, processed in full, then the anchor of the masks
                 int anchor = -1;
+                int end = words;
+                while (skip_listed && end > start && !(rowU[end - 1] & rowV[end - 1]))
+                {
+                    end--;
+                }
                 for (int k = start; k < words; k++)
                 {
                     uint64_t common = rowU[k] & rowV[k];
                     while (common)
                     {
-                        uint64_t identities = anchor < 0 ? 0 : getIdentities(u, v, anchor, k, common, fresh);
+                        uint64_t identities = anchor < 0 || !skip_listed ? 0 : getIdentities(u, v, k, common);
 #if defined(HOMOLOGY_SHADOW_SKIP)
                         // the checked build processes them all, and checks that each certified one is an identity
                         identity_expected = (identities >> countr_zero(common)) & 1;
@@ -4585,9 +4659,19 @@ protected:
 #endif
                         int w = k * 64 + countr_zero(common);
                         common &= common - 1;
-                        anchor = anchor < 0 ? w : anchor;
+                        listed_last = false;
                         bool born = addTriangle<Rows>(static_cast<int64_t>(x), u, v, w, value, fresh, intervals);
                         visit(static_cast<int64_t>(x), u, v, w, value, born);
+#if defined(HOMOLOGY_SHADOW_SKIP)
+                        // a certified triangle is masked in the fast build, which adds no row for it
+                        if (skip_listed && !identity_expected)
+#else
+                        if (skip_listed)
+#endif
+                        {
+                            addWitness(w, anchor < 0, end);
+                        }
+                        anchor = anchor < 0 ? w : anchor;
 #if defined(HOMOLOGY_SHADOW_SKIP)
                         if (identity_expected && (!born || !identity_seen))
                         {
@@ -4849,7 +4933,26 @@ private:
                 // the first triangle kills the new edge at its own value, so nothing is stored
                 return false;
             }
-            storeEdge<Rows>(x, u, v);
+            // it also does with active sides: x, the newest rank, is the pivot of {x} + S, so R = S at once
+            bar_one.clear();
+            if (sideU)
+            {
+                bar_one = reduced_one.at(getPair(u, w));
+            }
+            if (sideV)
+            {
+                RankSets::toggle(bar_one, reduced_one.at(getPair(v, w)), buffer_one);
+            }
+            if (!bar_one.empty())
+            {
+                reduced_one.assign(edges[x].second, bar_one);
+                for (int64_t y : bar_one)
+                {
+                    inverse_one.add(y, edges[x].second, reduced_one);
+                }
+                setFlag<Rows>(active, u, v);
+            }
+            return false;
         }
         if (sideU || sideV || getFlag<Rows>(active, u, v))
         {
@@ -4990,6 +5093,8 @@ public:
         if (!sparse)
         {
             star_guards = {&listed};
+            witnessed.assign(words, 0);
+            obstructed.assign(words, 0);
         }
         star_link.assign(words, 0);
         star_reached.assign(words, 0);
@@ -5124,9 +5229,8 @@ private:
 
         for (int z : seen_vertices)
         {
-            store();
             bar.clear();
-            if (reduced_two.contains(t))
+            if (!fresh && reduced_two.contains(t))
             {
                 bar = reduced_two.at(t);
             }
@@ -5137,6 +5241,22 @@ private:
                 {
                     RankSets::toggle(bar, reduced_two.at(key), buffer);
                 }
+            }
+            // the first tetrahedron's bar is {t} + S with t the newest key: its pivot is t, a death at t's own
+            // value, after which R[t] = S; so S is installed at once, with the inverse entries the update would
+            // add, and no interval (o3 4,096 H2: 253,563 of these, a fifth of the pass)
+            if (fresh)
+            {
+                fresh = false;
+                if (!bar.empty())
+                {
+                    reduced_two.assign(t, bar);
+                    for (int64_t y : bar)
+                    {
+                        inverse_two.add(y, t, reduced_two);
+                    }
+                }
+                continue;
             }
             if (!bar.empty())
             {
@@ -5170,6 +5290,7 @@ private:
             {
                 addToList<Rows>(getPair(a, b), a, b, t, a == u && b == v ? w : (a == u ? v : u));
             }
+            listed_last = true;
         }
     }
 
@@ -5345,6 +5466,7 @@ public:
         projected_two.assign(static_cast<size_t>(n) * words, 0);
         star_guards = {&projected_two, &projected};
         star_dismantled = true;
+        star_apex.assign(n, -1);
         star_link.assign(words, 0);
         star_reached.assign(words, 0);
     }
@@ -5531,7 +5653,27 @@ private:
                 // the first tetrahedron kills the new triangle at its own value, so nothing is stored
                 return false;
             }
-            storeTriangle(t, index);
+            // it also does with other live faces: t, the newest key, is the pivot of {t} + S, so R = S at once
+            assert(faces[0].first == index);
+            bar.clear();
+            for (int k = 1; k < 4; k++)
+            {
+                if (reduced_two.contains(faces[k].first))
+                {
+                    RankSets::toggle(bar, reduced_two.at(faces[k].first), buffer);
+                }
+            }
+            if (!bar.empty())
+            {
+                two_key_of.emplace(index, t);
+                projectTwo(t, 1);
+                reduced_two.assign(index, bar);
+                for (int64_t y : bar)
+                {
+                    inverse_two.add(y, index, reduced_two);
+                }
+            }
+            return false;
         }
         if (others || reduced_two.contains(index))
         {
@@ -5648,9 +5790,8 @@ private:
 
         for (int y : seen_vertices)
         {
-            store();
             bar.clear();
-            if (reduced_three.contains(s))
+            if (!fresh && reduced_three.contains(s))
             {
                 bar = reduced_three.at(s);
             }
@@ -5661,6 +5802,20 @@ private:
                 {
                     RankSets::toggle(bar, reduced_three.at(key), buffer);
                 }
+            }
+            // the first 4-simplex installs R[s] = S at once, as in the h2 pass
+            if (fresh)
+            {
+                fresh = false;
+                if (!bar.empty())
+                {
+                    reduced_three.assign(s, bar);
+                    for (int64_t x : bar)
+                    {
+                        inverse_three.add(x, s, reduced_three);
+                    }
+                }
+                continue;
             }
             if (!bar.empty())
             {
@@ -6171,7 +6326,24 @@ private:
                 // children
                 return false;
             }
-            store(e - 1);
+            // with other live facets too, as the new key is the pivot of {key} + S: R = S at once
+            bar.clear();
+            for (int p = 0; p <= e; p++)
+            {
+                if (p != parent && sets.contains(facets[p]))
+                {
+                    RankSets::toggle(bar, sets.at(facets[p]), buffer);
+                }
+            }
+            if (!bar.empty())
+            {
+                sets.assign(indices[e - 1], bar);
+                for (int64_t y : bar)
+                {
+                    inverse[e - 1].add(y, indices[e - 1], sets);
+                }
+            }
+            return false;
         }
         if (others || sets.contains(facets[parent]))
         {
@@ -6253,10 +6425,7 @@ private:
                         continue;
                     }
                     seen[k] |= uint64_t(1) << (z & 63);
-                    if (fresh[top])
-                    {
-                        store(top);
-                    }
+                    // a fresh x is not stored, so bar is S, and the first child installs R = S
                     bar.clear();
                     for (int p = 0; p <= top + 1; p++)
                     {
@@ -6264,6 +6433,19 @@ private:
                         {
                             RankSets::toggle(bar, sets.at(facets[p]), buffer);
                         }
+                    }
+                    if (fresh[top])
+                    {
+                        fresh[top] = false;
+                        if (!bar.empty())
+                        {
+                            sets.assign(self, bar);
+                            for (int64_t y : bar)
+                            {
+                                inverse[top].add(y, self, sets);
+                            }
+                        }
+                        continue;
                     }
                     if (!bar.empty())
                     {
@@ -6608,11 +6790,19 @@ private:
         return bits.data() + static_cast<size_t>(a) * words;
     }
 
+    // an arrival, never held before, so its fragile bit is clear; one probe sequence stores rank and apex
     void hold(int a, int b, int64_t rank, int apex)
     {
         setBit(withheld, a, b);
-        held_edges.emplace(getKey(a, b), Held()).first->rank = static_cast<int>(rank);
-        setApex(a, b, apex);
+        Held *held = held_edges.emplace(getKey(a, b), Held()).first;
+        held->rank = static_cast<int>(rank);
+        held->apex = apex;
+        assert(!getBit(fragile, a, b));
+        if (apex == -1)
+        {
+            setBit(fragile, a, b);
+            fragile_count++;
+        }
     }
 
     void setApex(int a, int b, int apex)
@@ -6911,27 +7101,57 @@ private:
             }
         }
         // each member's row in H_j, read in the link's words, only now that no hint was an apex; the copies,
-        // if any, take n/64 words each
-        members.clear();
+        // if any, take n/64 words each; the members are listed as their rows are read, and a member is an apex if it
+        // misses no other, mostly told at its first word, so degrees are counted only for a dismantling (
+        // cube 1,000: the apex 13 members into 134)
+        size_t size = 0;
         for (int k = first; k < last; k++)
         {
-            for (uint64_t bits = link[k]; bits; bits &= bits - 1)
-            {
-                members.push_back(k * 64 + countr_zero(bits));
-            }
+            size += popcount(link[k]);
         }
-        size_t size = members.size();
         work += static_cast<int64_t>(size);
         rows.resize(size);
         if (filtered.size() < size * words)
         {
             filtered.resize(size * words);
         }
+        members.clear();
+        int word = first;
+        uint64_t bits = link[first];
+        for (size_t m = 0; m < size; m++)
+        {
+            while (!bits)
+            {
+                bits = link[++word];
+            }
+            int x = word * 64 + countr_zero(bits);
+            bits &= bits - 1;
+            members.push_back(x);
+            rows[m] = getEarlierRow(x, j, filtered.data() + m * words);
+            bool joined = true;
+            for (int k = first; k < last && joined; k++)
+            {
+                uint64_t rest = link[k] & ~rows[m][k];
+                if (k == (x >> 6))
+                {
+                    rest &= ~(uint64_t(1) << (x & 63));
+                }
+                joined = !rest;
+            }
+            // an apex ends the search: the rest of the rows are read only for a dismantling
+            if (joined)
+            {
+                apex = x;
+                hints[a] = apex;
+                hints[b] = apex;
+                return true;
+            }
+        }
+        // no apex: the anchor is the first member of most neighbours, as before
         int centre = 0;
         int most = -1;
         for (size_t m = 0; m < size; m++)
         {
-            rows[m] = getEarlierRow(members[m], j, filtered.data() + m * words);
             int degree = 0;
             for (int k = first; k < last; k++)
             {
@@ -6941,14 +7161,6 @@ private:
             {
                 most = degree;
                 centre = static_cast<int>(m);
-            }
-            // an apex ends the search: the rest of the rows are read only for a dismantling
-            if (degree == static_cast<int>(size) - 1)
-            {
-                apex = members[centre];
-                hints[a] = apex;
-                hints[b] = apex;
-                return true;
             }
         }
         return isDismantled(centre, first, last);
@@ -7424,6 +7636,7 @@ private:
             return false;
         }
         size_t edges = h0.candidates.size() + h0.merges.size();
+        h0.withheld_from = edges;
         EdgeWithholding withholding(n);
         int64_t held = withholding.run(h0);
         if (withholding.getGivenUp())
@@ -7550,8 +7763,11 @@ private:
             return 2;
         }
 #endif
-        // on a sparse graph the bits must not dwarf the edge list itself; the h2 pass then reads rows instead
-        if (getBitsetBytes(n, lastDim) > 4 * sizeof(Entry) * edges)
+        // on a sparse graph the bits must not dwarf the edge list itself; the h2 pass then reads rows instead; but a
+        // graph that withholding thinned keeps the planes while they fit in the edges it held before (
+        // cube 1,000 to h3 keeps 5,934 of 375,863 edges, and its 0.5 MB of planes reduce in 2.7 ms, not 19.5)
+        size_t bits = getBitsetBytes(n, lastDim);
+        if (bits > 4 * sizeof(Entry) * edges && bits > sizeof(Entry) * h0.withheld_from)
         {
 #if defined(HOMOLOGY_GENERAL_ALL)
             // the general pass has no rows, so a sparse graph goes to cohomology
