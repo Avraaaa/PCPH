@@ -1460,6 +1460,73 @@ public:
         return distanceMatrix;
     }
 
+    // idea from: Bauer, Ripser (2021), binary input; the same layout as RedZeD's --lower
+    // raw little-endian float32, the lower triangle row by row with no header and no diagonal, so that every
+    // engine of a benchmark can read the one file; an empty file is one vertex, as for those two
+    static DistanceMatrix loadFromBinary(istream &file)
+    {
+        static_assert(endian::native == endian::little && numeric_limits<float>::is_iec559 && sizeof(float) == 4);
+        file.seekg(0, ios::end);
+        streamoff bytes = file.tellg();
+        file.seekg(0, ios::beg);
+        if (bytes < 0 || !file)
+        {
+            throw runtime_error("file could not be read");
+        }
+        if (bytes % static_cast<streamoff>(sizeof(float)) != 0)
+        {
+            throw invalid_argument("expected a lower triangular distance matrix");
+        }
+        int64_t m = bytes / static_cast<streamoff>(sizeof(float));
+        // the square root is rounded, so correct by a step either way
+        int64_t n = static_cast<int64_t>((1.0 + sqrt(1.0 + 8.0 * static_cast<double>(m))) / 2.0);
+        while (n > 1 && n * (n - 1) / 2 > m)
+        {
+            n--;
+        }
+        while ((n + 1) * n / 2 <= m)
+        {
+            n++;
+        }
+        if (n * (n - 1) / 2 != m)
+        {
+            throw invalid_argument("expected a lower triangular distance matrix");
+        }
+        if (n > numeric_limits<int>::max())
+        {
+            throw length_error("distance matrix too large");
+        }
+
+        DistanceMatrix distanceMatrix(static_cast<int>(n));
+        vector<float> chunk(1 << 16);
+        for (int64_t done = 0; done < m;)
+        {
+            int64_t count = min(static_cast<int64_t>(chunk.size()), m - done);
+            streamsize wanted = static_cast<streamsize>(count * sizeof(float));
+            file.read(reinterpret_cast<char *>(chunk.data()), wanted);
+            if (file.gcount() != wanted)
+            {
+                throw runtime_error("file could not be read");
+            }
+            for (int64_t k = 0; k < count; k++)
+            {
+                // every float is a double exactly, so the text of these values reads to the same bits
+                double value = chunk[k];
+                if (!isfinite(value))
+                {
+                    throw invalid_argument("invalid number");
+                }
+                if (value < 0)
+                {
+                    throw invalid_argument("invalid distance");
+                }
+                distanceMatrix.distances[done + k] = value;
+            }
+            done += count;
+        }
+        return distanceMatrix;
+    }
+
     // idea from: Hickok et al. (2024), Anai et al. (2019), weighted rips with p = 1
     // apply once to raw distances in place, using diameter units (twice the paper's t)
     void applyWeights(span<const double> weights)
@@ -8991,7 +9058,8 @@ static CommandLine parseOptions(int argc, char **argv)
         string value = argv[i];
         size_t end = 0;
 
-        if (arg == "--format" && (value == "points" || value == "distance" || value == "edges"))
+        if (arg == "--format" && (value == "points" || value == "distance" || value == "binary" ||
+                                    value == "edges"))
         {
             command.format = value;
         }
@@ -9109,7 +9177,7 @@ int main(int argc, char **argv)
         BinomialTable table;
 
         auto loading = Clock::now();
-        ifstream input(argv[1]);
+        ifstream input(argv[1], format == "binary" ? ios::in | ios::binary : ios::in);
         if (!input)
         {
             throw runtime_error("file could not be opened");
@@ -9144,9 +9212,10 @@ int main(int argc, char **argv)
             double distanceTime = 0.0;
             auto distances = [&]()
             {
-                if (format == "distance")
+                if (format == "distance" || format == "binary")
                 {
-                    auto matrix = DistanceMatrix::loadFromFile(input);
+                    auto matrix = format == "binary" ? DistanceMatrix::loadFromBinary(input)
+                                                     : DistanceMatrix::loadFromFile(input);
                     start = Clock::now();
                     return matrix;
                 }
@@ -9211,7 +9280,7 @@ int main(int argc, char **argv)
     catch (const exception &error)
     {
         cout << error.what() << '\n';
-        cout << "Usage: ph_cli <input> [--format points|distance|edges] [--weights FILE] [--maxdim N] [--threshold T] [--engine cohomology|boundary] [--cycles] [--short-rings K] [--memory MiB]\n";
+        cout << "Usage: ph_cli <input> [--format points|distance|binary|edges] [--weights FILE] [--maxdim N] [--threshold T] [--engine cohomology|boundary] [--cycles] [--short-rings K] [--memory MiB]\n";
         return 1;
     }
 
