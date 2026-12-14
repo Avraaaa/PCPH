@@ -5861,6 +5861,519 @@ private:
     }
 };
 
+// idea from: Kapulkin and Kershaw, RedZeD (2026), sections 2 and 3, active enumeration, with one static order
+// for any top degree K: the simplices whose youngest edge
+// is x = uv form a tree, whose children add a vertex below the others joined to all of them by edges before x; a
+// simplex's youngest facet is its parent, and one with a child is a birth (the cone lemma), so the walk visits every
+// simplex after its facets and never descends from a death; every simplex up to dimension K is reduced, and of the
+// (K+1)-simplices only the children of a live K-simplex, as in the h1 to h3 passes
+class ActiveHk
+{
+public:
+    ActiveHk(int n, int top, vector<pair<double, int64_t>> births, const vector<H0Merge> &merges) : table(n, top)
+    {
+        this->n = n;
+        this->top = top;
+        words = (n + 63) / 64;
+
+        // every edge in filtration order, merged in place from the back as in TriangleStream
+        size_t count = births.size();
+        edges = std::move(births);
+        edges.resize(count + merges.size());
+        tree.assign(edges.size(), false);
+        size_t k = edges.size();
+        size_t b = count;
+        for (size_t t = merges.size(); t > 0; t--)
+        {
+            pair<double, int64_t> edge(merges[t - 1].edge.value, merges[t - 1].edge.index);
+            while (b > 0 && edges[b - 1] > edge)
+            {
+                edges[--k] = edges[--b];
+            }
+            edges[--k] = edge;
+            tree[k] = true;
+        }
+
+        before.assign(static_cast<size_t>(n) * words, 0);
+        projected.assign(static_cast<size_t>(n) * words, 0);
+        reduced.resize(top + 1);
+        inverse.resize(top + 1);
+        candidates.assign(static_cast<size_t>(top + 2) * words, 0);
+        limits.assign(top + 2, 0);
+        chain.assign(top + 2, 0);
+        keys.assign(top + 2, 0);
+        indices.assign(top + 2, 0);
+        fresh.assign(top + 2, false);
+        sorted.assign(top + 2, 0);
+        prefix.assign(top + 3, 0);
+        suffix.assign(top + 3, 0);
+        facets.assign(top + 2, 0);
+        seen.assign(words, 0);
+    }
+
+    // whether the colex index of every simplex up to dimension top fits int64_t: the largest binomial coefficient
+    // up to C(n, top + 1), not that one alone (n = 67, top = 66); and the keys, one per birth, so at most
+    // the simplices of dimensions 1 to top (a complete graph of 65 vertices to h64 has 2^64 - 65 births)
+    static bool fits(int n, int top)
+    {
+        int k = top < n ? top + 1 : n;
+        if (BinomialTable::choose(n, min(k, n / 2)) == -1)
+        {
+            return false;
+        }
+        int64_t simplices = 0;
+        for (int d = 1; d <= min(top, n - 1); d++)
+        {
+            int64_t count = BinomialTable::choose(n, d + 1);
+            if (count == -1 || count > (int64_t(1) << 62) - simplices)
+            {
+                return false;
+            }
+            simplices += count;
+        }
+        return true;
+    }
+
+    void run(vector<Interval> &intervals)
+    {
+        // the edges not reached yet start past every key, so that the search below sees a sorted array
+        starts.assign(edges.size(), numeric_limits<int64_t>::max());
+        for (size_t r = 0; r < edges.size(); r++)
+        {
+            starts[r] = next_key;
+            Edge edge = Edge::fromIndex(edges[r].second, edges[r].first);
+            // a tree edge has no common earlier neighbour, so no triangle with it youngest (the cone lemma)
+            if (!tree[r])
+            {
+                value = edges[r].first;
+                chain[0] = edge.u;
+                chain[1] = edge.v;
+                keys[1] = next_key++;
+                indices[1] = edges[r].second;
+                fresh[1] = true;
+                const uint64_t *rowU = getRow(before, edge.u);
+                const uint64_t *rowV = getRow(before, edge.v);
+                uint64_t *common = getCandidates(1);
+                for (int k = 0; k < words; k++)
+                {
+                    common[k] = rowU[k] & rowV[k];
+                }
+                limits[1] = words;
+                if (top == 1)
+                {
+                    enumerate(intervals);
+                }
+                else
+                {
+                    walk(1, intervals);
+                }
+            }
+            setBit(before, edge.u, edge.v);
+        }
+        for (int d = 1; d <= top; d++)
+        {
+            inverse[d].forEachKey([&](int64_t y)
+                                  {
+                                      intervals.emplace_back(d, getValue(y), numeric_limits<double>::infinity(), -1,
+                                                             -1);
+                                  });
+        }
+#if !defined(NDEBUG)
+        // every listed top simplex projects its edges once and an unlisted one none: a stale count changes no bar,
+        // only masks less, so the tests check it here
+        uint64_t projections = 0;
+        projected_count.forEach([&](int64_t, uint64_t count)
+                                {
+                                    projections += count;
+                                });
+        assert(projections == listed.size() * uint64_t(top + 1) * uint64_t(top) / 2);
+#endif
+        if (masked > 0)
+        {
+            cout << "Masked " << masked << " simplices of dimension " << top << endl;
+        }
+    }
+
+private:
+    int n;
+    int top;
+    int words;
+    BinomialTable table;
+    vector<pair<double, int64_t>> edges;
+    vector<bool> tree;
+    // one bit per vertex pair: the edges before the current one, and the edges of some live, listed top simplex
+    vector<uint64_t> before, projected;
+    // 64 bits: an edge can lie in more than 2^32 live top simplices (an 18-partite graph to h17)
+    PivotMap<uint64_t> projected_count;
+    PivotMap<char> listed;
+    // per dimension d: colex index of a d-simplex -> sorted keys of d-simplices, and the inverse
+    vector<KeySets> reduced;
+    vector<InverseSets> inverse;
+    // a key is the position of a birth in the walk, which within one dimension is the order of the walk; starts
+    // holds the first key of each edge, so that a key gives its edge and so its value
+    int64_t next_key = 0;
+    vector<int64_t> starts;
+    double value = 0;
+    // the walk, per depth d: the simplex chain[0 .. d] (the edge, then its other vertices descending), its key and
+    // colex index, whether it is a birth still the implicit singleton, and the candidates for its children
+    vector<uint64_t> candidates;
+    vector<int> limits, chain;
+    vector<int64_t> keys, indices;
+    vector<bool> fresh;
+    // scratch: the vertices sorted, the colex sums from the front and (shifted) from the back, the facets' indices
+    vector<int> sorted;
+    vector<int64_t> prefix, suffix, facets;
+    vector<int64_t> bar, buffer, touched;
+    vector<uint64_t> seen;
+    int64_t masked = 0;
+
+    const uint64_t *getRow(const vector<uint64_t> &bits, int a) const
+    {
+        return bits.data() + static_cast<size_t>(a) * words;
+    }
+
+    bool getBit(const vector<uint64_t> &bits, int a, int b) const
+    {
+        return (bits[static_cast<size_t>(a) * words + (b >> 6)] >> (b & 63)) & 1;
+    }
+
+    void setBit(vector<uint64_t> &bits, int a, int b)
+    {
+        bits[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
+        bits[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
+    }
+
+    void clearBit(vector<uint64_t> &bits, int a, int b)
+    {
+        bits[static_cast<size_t>(a) * words + (b >> 6)] &= ~(uint64_t(1) << (b & 63));
+        bits[static_cast<size_t>(b) * words + (a >> 6)] &= ~(uint64_t(1) << (a & 63));
+    }
+
+    uint64_t *getCandidates(int d)
+    {
+        return candidates.data() + static_cast<size_t>(d) * words;
+    }
+
+    double getValue(int64_t key) const
+    {
+        return edges[upper_bound(starts.begin(), starts.end(), key) - starts.begin() - 1].first;
+    }
+
+    // the colex index of chain[0 .. d] and of each of its facets, facets[p] without sorted[p]; a simplex above the
+    // top has only its facets', as its own may not fit (-1)
+    int64_t getIndices(int d)
+    {
+        for (int i = 0; i <= d; i++)
+        {
+            sorted[i] = chain[i];
+        }
+        sort(sorted.begin(), sorted.begin() + d + 1);
+        prefix[0] = 0;
+        for (int i = 0; i <= min(d, top); i++)
+        {
+            prefix[i + 1] = prefix[i] + table.getCoefficient(sorted[i], i + 1);
+        }
+        suffix[d + 1] = 0;
+        for (int i = d; i >= 0; i--)
+        {
+            suffix[i] = suffix[i + 1] + (i > 0 ? table.getCoefficient(sorted[i], i) : 0);
+        }
+        for (int p = 0; p <= d; p++)
+        {
+            facets[p] = prefix[p] + suffix[p + 1];
+        }
+        return d <= top ? prefix[d + 1] : -1;
+    }
+
+    // the simplex at depth d is a live class from now on
+    void store(int d)
+    {
+        reduced[d].assign(indices[d], {keys[d]});
+        inverse[d].add(keys[d], indices[d], reduced[d]);
+        fresh[d] = false;
+    }
+
+    // the children of the simplex at depth d < top, in ascending order of their new vertex; at depth top - 1, the
+    // top simplices certified to change nothing are masked: after the
+    // first child (the anchor y), a child with new vertex z is born and killed at once by its own child through y
+    // when yz is before x and no live top simplex has the edge uv or the edge w z, w the last vertex added before z,
+    // as every facet of dimension top - 1 holds one of the two disjoint edges
+    void walk(int d, vector<Interval> &intervals)
+    {
+        const uint64_t *common = getCandidates(d);
+        bool masks = d == top - 1 && top >= 3;
+        int last = chain[d];
+        int anchor = -1;
+        for (int k = 0; k < limits[d]; k++)
+        {
+            uint64_t bits = common[k];
+            while (bits)
+            {
+                uint64_t identities = !masks || anchor < 0 || getBit(projected, chain[0], chain[1])
+                                          ? 0
+                                          : bits & getRow(before, anchor)[k] & ~getRow(projected, last)[k];
+#if defined(HOMOLOGY_SHADOW_SKIP)
+                bool expected = (identities >> countr_zero(bits)) & 1;
+                masked += expected;
+#else
+                uint64_t ordinary = bits & ~identities;
+                uint64_t skipped = identities & (ordinary ? (ordinary & (~ordinary + 1)) - 1 : ~uint64_t(0));
+                masked += popcount(skipped);
+                bits &= ~skipped;
+                if (!bits)
+                {
+                    break;
+                }
+#endif
+                int z = k * 64 + countr_zero(bits);
+                bits &= bits - 1;
+                anchor = anchor < 0 ? z : anchor;
+                chain[d + 1] = z;
+                bool identity = addSimplex(d + 1, intervals);
+#if defined(HOMOLOGY_SHADOW_SKIP)
+                if (expected && !identity)
+                {
+                    throw logic_error("a masked simplex changed the reduction");
+                }
+#else
+                (void)identity;
+#endif
+            }
+        }
+        if (fresh[d])
+        {
+            store(d);
+        }
+    }
+
+    // the reduction step for the simplex chain[0 .. e], then its children: the walk below the top, active
+    // enumeration at it; whether it changed nothing (born in the top dimension and killed at once, nothing stored)
+    bool addSimplex(int e, vector<Interval> &intervals)
+    {
+        int64_t index = getIndices(e);
+        int parent = static_cast<int>(find(sorted.begin(), sorted.begin() + e + 1, chain[e]) - sorted.begin());
+        assert(facets[parent] == indices[e - 1]);
+        KeySets &sets = reduced[e - 1];
+        bool others = false;
+        if (sets.size() > 0)
+        {
+            for (int p = 0; p <= e && !others; p++)
+            {
+                others = p != parent && sets.contains(facets[p]);
+            }
+        }
+        if (fresh[e - 1])
+        {
+            fresh[e - 1] = false;
+            if (!others)
+            {
+                // the first child kills the new class at its own value, so nothing is stored; a death has no
+                // children
+                return false;
+            }
+            store(e - 1);
+        }
+        if (others || sets.contains(facets[parent]))
+        {
+            bar.clear();
+            for (int p = 0; p <= e; p++)
+            {
+                if (sets.contains(facets[p]))
+                {
+                    RankSets::toggle(bar, sets.at(facets[p]), buffer);
+                }
+            }
+            if (!bar.empty())
+            {
+                resolve(e - 1, index, intervals);
+                return false;
+            }
+        }
+        // born: its children, which hold candidates below its newest vertex joined to it
+        keys[e] = next_key++;
+        indices[e] = index;
+        fresh[e] = true;
+        int z = chain[e];
+        const uint64_t *from = getCandidates(e - 1);
+        const uint64_t *rowZ = getRow(before, z);
+        uint64_t *into = getCandidates(e);
+        int limit = (z >> 6) + 1;
+        for (int k = 0; k < limit; k++)
+        {
+            into[k] = from[k] & rowZ[k];
+        }
+        into[limit - 1] &= (uint64_t(1) << (z & 63)) - 1;
+        limits[e] = limit;
+        if (e < top)
+        {
+            walk(e, intervals);
+            return false;
+        }
+        return enumerate(intervals);
+    }
+
+    // active enumeration for the top simplex x = chain[0 .. top], just born: step 1, its children with another
+    // live facet; step 2, if x is still live, one more child kills it; the others are births above the top
+    bool enumerate(vector<Interval> &intervals)
+    {
+        const uint64_t *children = getCandidates(top);
+        int limit = limits[top];
+        KeySets &sets = reduced[top];
+        int64_t self = indices[top];
+        for (int k = 0; k < limit; k++)
+        {
+            seen[k] = 0;
+        }
+        if (sets.size() > 0)
+        {
+            // a live top facet x - a + z holds every edge from z to x but za, so z is joined in the projection to
+            // all of x but at most one vertex
+            for (int k = 0; k < limit; k++)
+            {
+                uint64_t all = ~uint64_t(0);
+                uint64_t most = 0;
+                for (int i = 0; i <= top; i++)
+                {
+                    uint64_t row = getRow(projected, chain[i])[k];
+                    most = (most & row) | all;
+                    all &= row;
+                }
+                for (uint64_t bits = children[k] & most; bits; bits &= bits - 1)
+                {
+                    int z = k * 64 + countr_zero(bits);
+                    chain[top + 1] = z;
+                    getIndices(top + 1);
+                    bool others = false;
+                    for (int p = 0; p <= top + 1 && !others; p++)
+                    {
+                        others = sorted[p] != z && sets.contains(facets[p]);
+                    }
+                    if (!others)
+                    {
+                        continue;
+                    }
+                    seen[k] |= uint64_t(1) << (z & 63);
+                    if (fresh[top])
+                    {
+                        store(top);
+                    }
+                    bar.clear();
+                    for (int p = 0; p <= top + 1; p++)
+                    {
+                        if (sets.contains(facets[p]))
+                        {
+                            RankSets::toggle(bar, sets.at(facets[p]), buffer);
+                        }
+                    }
+                    if (!bar.empty())
+                    {
+                        resolve(top, -1, intervals);
+                    }
+                }
+            }
+        }
+        if (fresh[top] || sets.contains(self))
+        {
+            for (int k = 0; k < limit; k++)
+            {
+                uint64_t left = children[k] & ~seen[k];
+                if (!left)
+                {
+                    continue;
+                }
+                if (fresh[top])
+                {
+                    // x is still the singleton {x}, so it simply dies at its own value
+                    fresh[top] = false;
+                    return true;
+                }
+                chain[top + 1] = k * 64 + countr_zero(left);
+                bar = sets.at(self);
+                resolve(top, getIndices(top + 1), intervals);
+                break;
+            }
+        }
+        if (fresh[top])
+        {
+            store(top);
+        }
+        if (sets.contains(self))
+        {
+            listed.emplace(self, 1);
+            project(self, 1);
+        }
+        return false;
+    }
+
+    // the simplex of colex index death kills the youngest class of dimension d in bar; every set holding it absorbs
+    // bar
+    void resolve(int d, int64_t death, vector<Interval> &intervals)
+    {
+        KeySets &sets = reduced[d];
+        InverseSets &holders = inverse[d];
+        int64_t j = bar.back();
+        holders.collect(j, touched, sets);
+        for (int64_t z : touched)
+        {
+            vector<int64_t> &set = sets.at(z);
+            RankSets::toggle(set, bar, buffer);
+            for (int64_t y : bar)
+            {
+                if (y != j)
+                {
+                    if (binary_search(set.begin(), set.end(), y))
+                    {
+                        holders.add(y, z, sets);
+                    }
+                    else
+                    {
+                        holders.remove(y, sets);
+                    }
+                }
+            }
+            if (set.empty())
+            {
+                sets.erase(z);
+                if (d == top && listed.contains(z))
+                {
+                    listed.erase(z);
+                    project(z, -1);
+                }
+            }
+        }
+        holders.erase(j);
+        double birth = getValue(j);
+        if (birth != value)
+        {
+            intervals.emplace_back(d, birth, value, -1, -1, -1, death);
+        }
+    }
+
+    // the edges of a listed top simplex, counted as it is listed and as its set empties
+    void project(int64_t index, int change)
+    {
+        vector<int> vertices = table.decode(index, top);
+        for (size_t a = 0; a < vertices.size(); a++)
+        {
+            for (size_t b = a + 1; b < vertices.size(); b++)
+            {
+                int64_t edge = static_cast<int64_t>(vertices[a]) * n + vertices[b];
+                uint64_t &count = *projected_count.emplace(edge, 0).first;
+                count += change;
+                if (count == 0)
+                {
+                    projected_count.erase(edge);
+                    clearBit(projected, vertices[a], vertices[b]);
+                }
+                else if (count == 1 && change > 0)
+                {
+                    setBit(projected, vertices[a], vertices[b]);
+                }
+            }
+        }
+    }
+};
+
 // idea from: Boissonnat and Pritam (2020), edge collapse of flag complexes, here certified by dismantled links
 // in a forward sweep: an edge whose link among the edges before it is
 // dismantled is withheld; each insertion, one at a time, is checked against the withheld edges whose link it may
@@ -6714,6 +7227,9 @@ public:
 #else
         bool certifiable = getActiveDim(distances.size(), options, cycles, true) == 1 && distances.births.empty() &&
                            (!options.threshold || *options.threshold > 0) && PointGrid::isUseful(distances);
+#if defined(HOMOLOGY_GENERAL_ALL)
+        certifiable = false;
+#endif
 #endif
         // a cloud whose h1 pass ends at a certified length before the threshold, or before a bound of the enclosing
         // radius when none is given, needs neither the radius nor a count of every edge (section 1.16); one too
@@ -6978,9 +7494,14 @@ private:
 #endif
         // cycle representatives come from the cohomology pivots
         int lastDim = min(options.max_dim, n - 1);
-        if ((options.want_cycles && cycles) || lastDim < 1 || lastDim > 3)
+        if ((options.want_cycles && cycles) || lastDim < 1)
         {
             return 0;
+        }
+        // past h3, the general pass while every simplex index fits
+        if (lastDim > 3)
+        {
+            return ActiveHk::fits(n, lastDim) && getBitsetBytes(n, lastDim) <= ACTIVE_BITSET_BYTES ? lastDim : 0;
         }
         // a 4-simplex's index is c(n, 5), whose computation overflows beyond about 9,500 vertices
         if (lastDim == 3 && n > 8192)
@@ -7001,7 +7522,11 @@ private:
     // one adjacency bit per vertex pair in each plane
     static size_t getBitsetBytes(int n, int lastDim)
     {
-        size_t planes = lastDim == 1 ? 1 : (lastDim == 2 ? 3 : 4);
+        // the general pass past h3 holds the edges before and the projection of its live top simplices
+        size_t planes = lastDim == 1 ? 1 : (lastDim == 2 ? 3 : (lastDim == 3 ? 4 : 2));
+#if defined(HOMOLOGY_GENERAL_ALL)
+        planes = 2;
+#endif
         return planes * static_cast<size_t>(n) * ((n + 63) / 64) * 8;
     }
 
@@ -7028,8 +7553,13 @@ private:
         // on a sparse graph the bits must not dwarf the edge list itself; the h2 pass then reads rows instead
         if (getBitsetBytes(n, lastDim) > 4 * sizeof(Entry) * edges)
         {
+#if defined(HOMOLOGY_GENERAL_ALL)
+            // the general pass has no rows, so a sparse graph goes to cohomology
+            return 0;
+#else
             rows = lastDim == 2;
             return rows ? 2 : 0;
+#endif
         }
         return lastDim;
     }
@@ -7096,6 +7626,10 @@ private:
                           const EdgeHistogram &histogram)
     {
         int n = distances.size();
+#if defined(HOMOLOGY_GENERAL_ALL)
+        // the tests send h1 through the general pass too, not the stream
+        return false;
+#endif
         return getActiveDim(n, options, cycles, true) == 1 &&
                getBitsetBytes(n, 1) <= 4 * sizeof(Entry) * histogram.count &&
                histogram.count < STREAM_EDGES;
@@ -7452,7 +7986,18 @@ private:
                 timings->dim_one = Milliseconds(Clock::now() - started).count();
             }
         };
-        if (pass == 1)
+#if defined(HOMOLOGY_GENERAL_ALL)
+        // the tests send every pass through the general one
+        if (true)
+#else
+        if (pass > 3)
+#endif
+        {
+            ActiveHk general(n, pass, std::move(h0.candidates), h0.merges);
+            general.run(intervals);
+            record();
+        }
+        else if (pass == 1)
         {
             ActiveH1 h1(n);
             size_t next = 0;
