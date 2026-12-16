@@ -12,7 +12,6 @@ import os, shutil, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'build')
 SOURCE = os.path.join(ROOT, 'src', 'homology.cpp')
-RIPSER = os.path.join(ROOT, 'external', 'competitors', 'ripser', 'ripser.cpp')
 REDZED = os.path.join(ROOT, 'external', 'competitors', 'redzed', 'python', 'cpp', 'redzed.cpp')
 # optional: Koyama, Memoli, Robins and Turner's H1-only code, built when its header libraries are present
 PERSEUS = os.path.join(ROOT, 'external', 'competitors', 'perseus')
@@ -32,7 +31,7 @@ def compile(standard, flags, source, name, libraries=()):
 COMPILER = shutil.which('g++') or r'C:\msys64\ucrt64\bin\g++.exe'
 if not os.path.exists(COMPILER):
     sys.exit('g++ not found: install MSYS2 ucrt64 g++ or add C:/msys64/ucrt64/bin to PATH')
-for source, repository in ((RIPSER, 'Ripser/ripser as ripser'), (REDZED, 'nkershaw01/RedZeD as redzed')):
+for source, repository in ((REDZED, 'nkershaw01/RedZeD as redzed'),):
     if not os.path.exists(source):
         sys.exit(f'missing {source}: clone {repository} into external/competitors')
 
@@ -49,14 +48,20 @@ compile('c++20', CHECK + ['-DHOMOLOGY_SLAB_EDGES=64', '-DHOMOLOGY_H1_LISTS', '-D
 # with stars of any size; no edge withheld, so that the passes see whole graphs
 compile('c++20', CHECK + ['-DHOMOLOGY_SHADOW_SKIP', '-DHOMOLOGY_STAR_MIN=1', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
         'ph_cli_check_shadow')
-# every h2 homology pass on the neighbour rows instead of the bit planes, and no star skipped in the h3 pass, so that
+# every homology pass from h2 on on neighbour rows instead of bit planes, and no star skipped, so that
 # the tests see its ordinary path and its masks
 compile('c++20', CHECK + ['-DHOMOLOGY_ACTIVE_ROWS', '-DHOMOLOGY_NO_STARS', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
         'ph_cli_check_rows')
 # every homology pass, h1 to h3 included, through the general one, its masked simplices processed after all and
 # each checked to change nothing, on whole graphs, as ph_cli_check runs it on withheld ones from h4 up
-compile('c++20', CHECK + ['-DHOMOLOGY_GENERAL_ALL', '-DHOMOLOGY_SHADOW_SKIP', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
-        'ph_cli_check_general')
+compile('c++20', CHECK + ['-DHOMOLOGY_GENERAL_ALL', '-DHOMOLOGY_SHADOW_SKIP', '-DHOMOLOGY_NO_WITHHOLD', '-DHOMOLOGY_NO_STARS'],
+        SOURCE, 'ph_cli_check_general')
+# the same with whole stars of any size, skipped or written down, each checked against its boundaries
+compile('c++20', CHECK + ['-DHOMOLOGY_GENERAL_ALL', '-DHOMOLOGY_SHADOW_SKIP', '-DHOMOLOGY_NO_WITHHOLD', '-DHOMOLOGY_STAR_MIN=1'],
+        SOURCE, 'ph_cli_check_general_stars')
+# the same again on neighbour rows, each star on planes of its own
+compile('c++20', CHECK + ['-DHOMOLOGY_GENERAL_ALL', '-DHOMOLOGY_ACTIVE_ROWS', '-DHOMOLOGY_SHADOW_SKIP',
+                          '-DHOMOLOGY_NO_WITHHOLD', '-DHOMOLOGY_STAR_MIN=1'], SOURCE, 'ph_cli_check_general_rows')
 # the h1 slabs against a plain sort, for every cap
 compile('c++20', CHECK, os.path.join(ROOT, 'tests', 'slabs.cpp'), 'test_slabs')
 # the forced builds keep testing cohomology on inputs the default build sends to the active passes; the sparse one
@@ -64,7 +69,8 @@ compile('c++20', CHECK, os.path.join(ROOT, 'tests', 'slabs.cpp'), 'test_slabs')
 compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_SPARSE', '-DHOMOLOGY_NO_ACTIVE'], SOURCE, 'ph_cli_check_sparse')
 compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_DENSE', '-DHOMOLOGY_NO_ACTIVE', '-DHOMOLOGY_NO_WITHHOLD'], SOURCE,
         'ph_cli_check_dense')
-compile('c++11', FAST, RIPSER, 'ripser')
+# the tests compare with build/ripser.exe if it is there; it must print whole float32 values and, on windows, open
+# binary matrices in binary mode
 # psapi is only for redzed's own --timing report
 compile('c++17', FAST, REDZED, 'redzed', ['-lpsapi'])
 perseusSource = os.path.join(PERSEUS, 'src', 'perseus.cpp')

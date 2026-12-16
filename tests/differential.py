@@ -8,7 +8,7 @@ Usage: uv run tests/differential.py [cases] [seed]   (after uv run bench/build.p
 Runs in a temporary directory. Integer distances keep the comparison with Ripser's
 float values exact and produce many ties, which is where pairing bugs hide.
 """
-import collections, ctypes, itertools, math, os, random, re, subprocess, sys, tempfile
+import collections, ctypes, itertools, math, os, random, re, struct, subprocess, sys, tempfile
 
 # a crash ends with an exit code, not a Windows dialog that waits for a click; child processes inherit the mode
 if os.name == 'nt':
@@ -20,12 +20,15 @@ BUILD = os.path.join(ROOT, 'build')
 OURS = os.environ.get('PH_CLI', os.path.join(BUILD, 'ph_cli_check.exe'))
 SPARSE = os.environ.get('PH_CLI_SPARSE', os.path.join(BUILD, 'ph_cli_check_sparse.exe'))
 DENSE = os.environ.get('PH_CLI_DENSE', os.path.join(BUILD, 'ph_cli_check_dense.exe'))
-# every h2 homology pass on the neighbour rows
+# every homology pass from h2 on on the neighbour rows
 ROWS = os.environ.get('PH_CLI_ROWS', os.path.join(BUILD, 'ph_cli_check_rows.exe'))
-# processes the triangles the h2 pass masks, and stops if one of them changes the reduction
+# processes the simplices that the passes of h2 and up mask, and stops if one of them changes the reduction
 SHADOW = os.environ.get('PH_CLI_SHADOW', os.path.join(BUILD, 'ph_cli_check_shadow.exe'))
 # every homology pass through the general one, its masks checked
 GENERAL = os.environ.get('PH_CLI_GENERAL', os.path.join(BUILD, 'ph_cli_check_general.exe'))
+STARS = os.environ.get('PH_CLI_STARS', os.path.join(BUILD, 'ph_cli_check_general_stars.exe'))
+# the same on neighbour rows, each star on planes of its own, masks and stars checked
+STAR_ROWS = os.environ.get('PH_CLI_STAR_ROWS', os.path.join(BUILD, 'ph_cli_check_general_rows.exe'))
 # the budget check needs the checked build's slab cap of 64 edges, whatever PH_CLI names
 CAPPED = os.environ.get('PH_CLI_CAPPED', os.path.join(BUILD, 'ph_cli_check.exe'))
 # the capped build with a whole stream limited to 2,000 edges
@@ -77,7 +80,7 @@ def ripserBars(text, maxDim):
 
 
 def run(args, cwd):
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=300)
     if result.returncode != 0:
         # a trapped undefined behaviour or failed bounds check also ends here
         raise RuntimeError(f'{args} failed with {result.returncode:#x}:\n{result.stdout}\n{result.stderr}')
@@ -91,6 +94,10 @@ def makeCase(rng):
     if rng.random() < 0.25:
         maxDim = rng.randint(4, 6)
         n = min(n, 14)
+        # past h8 the general pass runs without a degree fixed in the code
+        if rng.random() < 0.2:
+            maxDim = rng.randint(7, 10)
+            n = min(n, 12)
     kind = rng.choice(['points', 'distance', 'distance'])
     if kind == 'points':
         dim = rng.randint(1, 4)
@@ -109,6 +116,64 @@ def makeCase(rng):
     if rng.random() < 0.2:
         weights = [rng.choice([0, 0, 1, 2]) for _ in range(n)]
     return text, options, weights, kind, maxDim
+
+
+def writeBinary(path, values):
+    # the raw float32 lower triangle of ripser's binary format and redzed's --lower
+    open(path, 'wb').write(struct.pack(f'<{len(values)}f', *values))
+
+
+def checkBinary(rng):
+    # --format binary against the text of the same float32 values, which reads to the same doubles, and the
+    # files it must refuse
+    problems = []
+    cases = 0
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
+        data, text = os.path.join(work, 'input.bin'), os.path.join(work, 'input.txt')
+        for case in range(60):
+            n = rng.randint(1, 18)
+            maxDim = rng.randint(1, 3)
+            values = [struct.unpack('<f', struct.pack('<f', rng.choice([rng.random() * 10, float(rng.randint(0, 4))])))[0]
+                      for _ in range(n * (n - 1) // 2)]
+            writeBinary(data, values)
+            rows = [values[i * (i - 1) // 2:i * (i + 1) // 2] for i in range(n)]
+            open(text, 'w').write('\n'.join(' '.join(map(repr, r)) for r in rows) + '\n')
+            options = ['--maxdim', str(maxDim)] + (['--threshold', '5'] if case % 3 == 0 else [])
+            run([OURS, data, '--format', 'binary'] + options, work)
+            binary = bars(os.path.join(work, 'all_intervals'))
+            run([OURS, text, '--format', 'distance'] + options + ['--engine', 'boundary'], work)
+            cases += 1
+            if binary != bars(os.path.join(work, 'all_intervals')):
+                problems.append(f'n = {n}, {options}: binary and text differ')
+        # a first byte of 0x1a, which ends a file read in text mode on Windows, against ripser's binary reader
+        values = [struct.unpack('<f', bytes.fromhex('1a00003f'))[0], 1.0, 2.0]
+        writeBinary(data, values)
+        run([OURS, data, '--format', 'binary', '--maxdim', '1'], work)
+        float32 = lambda found: collections.Counter({(d, struct.unpack('<f', struct.pack('<f', b))[0],
+                                                       struct.unpack('<f', struct.pack('<f', e))[0] if e != math.inf else e): c
+                                                      for (d, b, e), c in found.items()})
+        cases += 1
+        if os.path.exists(RIPSER) and float32(bars(os.path.join(work, 'all_intervals'))) != float32(
+                ripserBars(run([RIPSER, '--format', 'binary', '--dim', '1', data], work), 1)):
+            problems.append('a 0x1a byte: ripser and this engine differ')
+        # an empty file is one vertex, as for ripser and redzed
+        open(data, 'wb').close()
+        run([OURS, data, '--format', 'binary', '--maxdim', '1'], work)
+        cases += 1
+        if open(os.path.join(work, 'all_intervals')).read().count('H0') != 1:
+            problems.append('an empty file is not one vertex')
+        refused = [(b'\0' * 5, 'expected a lower triangular'), (struct.pack('<2f', 1, 1), 'expected a lower triangular'),
+                   (struct.pack('<3f', 1, float('nan'), 1), 'invalid number'),
+                   (struct.pack('<3f', 1, float('inf'), 1), 'invalid number'),
+                   (struct.pack('<3f', 1, -1, 1), 'invalid distance')]
+        for content, message in refused:
+            open(data, 'wb').write(content)
+            result = subprocess.run([OURS, data, '--format', 'binary', '--maxdim', '1'], cwd=work, capture_output=True,
+                                    text=True, timeout=120)
+            cases += 1
+            if message not in result.stdout + result.stderr:
+                problems.append(f'{content!r}: expected {message}, got {(result.stdout + result.stderr).strip()}')
+    return f'{cases} binary cases, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
 
 
 def checkBudget():
@@ -416,8 +481,8 @@ def checkMasks():
     for n in (4, 5, 63, 64, 65, 127, 128, 129):
         cases.append((f'equal lengths, {n}', matrix(n, lambda i, j: 1), ['--maxdim', '2']))
     # a clique of four whose anchor and masked third vertex sit on either side of a word boundary: exactly one
-    # triangle masked; the vertices below it are joined odd to even, which has no triangle but enough edges that
-    # the h2 pass keeps bit planes rather than rows
+    # triangle masked, in the build of the general pass on planes without stars, as the others skip the stars whole;
+    # the vertices below are joined odd to even, which has no triangle but enough edges to keep the planes
     for low in (63, 127):
         clique = {low, low + 1, low + 2, low + 3}
         joined = lambda i, j, clique=clique, low=low: {i, j} <= clique or (i < low and j < low and (i - j) % 2 == 1)
@@ -484,7 +549,7 @@ def checkMasks():
     # 4-cycle 0..3 coned by 4, as the link of 56 (a cone: skipped); a coned octahedron (rim 0..5, apex 6) as the link
     # of 78, whose star has temporary h4 work; links that must not be skipped and kill a bar: a 4-cycle (an h2 bar)
     # and an octahedron (an h3 bar); a closed flag 2-sphere with a pendant vertex, where the guard on live h2 sets
-    # refuses; and complete graphs with stars across the word boundary
+    # fails, but the star has one triangle and so nothing to write; and complete graphs with stars across the word boundary
     def wheel(i, j):
         pair = {i, j}
         if pair == {5, 6}:
@@ -569,6 +634,22 @@ def checkMasks():
     # at 1 the opposite pairs are absent, so there is no 6-simplex at all and nothing to mask (at the default
     # threshold of 2 every pair is joined)
     cases.append(('general, cross-polytope S4 to h6, no masks', cross(4, 0), ['--maxdim', '6', '--threshold', '1']))
+    # an octahedron on 0 to 5 (opposite pairs 02, 13, 45), 01 late; 6 joined to 0 and 1, then 56: its link is the edge
+    # 01 and the triangle 015 holds a set, so the star of 56 must be written down; then 02 kills the sphere
+    def written(i, j, far):
+        pair = (min(i, j), max(i, j))
+        given = {(0, 1): 1.1, (0, 2): 1.4, (1, 3): far, (4, 5): far, (0, 6): 1.2, (1, 6): 1.2, (5, 6): 1.3}
+        return given.get(pair, far if 6 in pair else 1)
+    for top in (2, 3, 4):
+        cases.append((f'written star to h{top}', matrix(7, lambda i, j: written(i, j, 5)), ['--maxdim', str(top)]))
+    # the same past one word of the rows; the strip on the other points gives it edges enough for the homology pass
+    def strip(i, j):
+        if min(i, j) >= 70:
+            return written(i - 70, j - 70, 5)
+        return 2 if max(i, j) < 70 and abs(i - j) <= 2 else 6
+    cases.append(('written star to h3, past a word', matrix(77, strip), ['--maxdim', '3', '--threshold', '5']))
+    # past h8, where no degree is fixed in the code
+    cases.append(('general, complete graph 13 to h10', matrix(13, lambda i, j: 1), ['--maxdim', '10']))
     cases.append(('general, complete graph 12 to h5', matrix(12, lambda i, j: 1), ['--maxdim', '5']))
     # clouds to h4 and h5, where every degree runs through cohomology on the withheld graph
     spread = random.Random(48)
@@ -578,11 +659,18 @@ def checkMasks():
                       matrix(n, lambda i, j: math.dist(points[i], points[j])), ['--maxdim', str(top)]))
     problems = []
     # stars skipped by the checked build and its shadow at 1.5, and by the checked build at 1.4: the skips take the
-    # edge at 1.5, the refusals (a cycle, a sphere, a live h2 set on a side) do not
+    # edge at 1.5, the refusals (a cycle, a sphere) do not; the pendant's star has one triangle, so with a live h2
+    # set on a side the general pass skips it with nothing to write
     # (the shadow, which withholds no edge, at 1.5 and at 1.4)
     starsAtH3 = {'a path link, h3 stars': [1, 0], 'a wheel link, h3 stars': [7, 6],
                  'a coned octahedron link, h3 stars': [1, 0], 'a 4-cycle link, h3': [4, 4],
-                 'an octahedron link, h3': [0, 0], 'a pendant on a sphere, h3': [2, 2]}
+                 'an octahedron link, h3': [0, 0], 'a pendant on a sphere, h3': [3, 2]}
+    # at h2 the star of an edge is skipped whole if no live set holds a side and the search of STAR_ANCHORS anchors
+    # finds its link connected: in a complete graph that is every edge not in
+    # the tree; on the path link only 01's; the two parts are joined only by their last vertex, so none
+    starsAtH2 = {'a path link, h2': 1, 'a link joined by its last vertex, h2': 0, 'a live class outside the link, h2': 2}
+    for n in (4, 5, 63, 64, 65, 127, 128, 129):
+        starsAtH2[f'equal lengths, {n}'] = starsAtH2[f'equal lengths, stars, {n}'] = (n - 1) * (n - 2) // 2
     def starCount(text):
         found = re.search(r'Skipped (\d+) stars', text)
         return int(found.group(1)) if found else 0
@@ -599,35 +687,47 @@ def checkMasks():
             if found != expected or bars(os.path.join(work, 'all_intervals')) != expected:
                 problems.append(f'{name}: bars differ from the dense path')
                 continue
+            starred = run([STARS, data] + given, work)
+            if bars(os.path.join(work, 'all_intervals')) != expected:
+                problems.append(f'{name}: the general pass with stars differs from the dense path')
+                continue
+            inRows = run([STAR_ROWS, data] + given, work)
+            if bars(os.path.join(work, 'all_intervals')) != expected:
+                problems.append(f'{name}: the general pass on rows differs from the dense path')
+                continue
+            if starCount(inRows) != starCount(starred):
+                problems.append(f'{name}: the general pass skipped {starCount(inRows)} stars on rows, {starCount(starred)} on planes')
             general = run([GENERAL, data] + given, work)
             if bars(os.path.join(work, 'all_intervals')) != expected:
                 problems.append(f'{name}: the general pass differs from the dense path')
             elif name.startswith('general') and ('Masked' in general) != ('no masks' not in name):
                 problems.append(f'{name}: the general pass masked {"something" if "Masked" in general else "nothing"}')
-            elif name.startswith('equal lengths, ') and ('Masked' not in out or 'Masked' not in shadow):
+            elif name.startswith('written star') and not re.search(r'[1-9]\d* of them with sets written down', starred):
+                problems.append(f'{name}: no star was written down')
+            elif name.startswith('general, complete graph') and 'stars' not in starred:
+                problems.append(f'{name}: the general pass skipped no star')
+            elif name.endswith('to h10') and 'simplices of dimension 10' not in general:
+                problems.append(f'{name}: the pass did not run at h10')
+            elif name.startswith('equal lengths, ') and 'Masked' not in general:
                 problems.append(f'{name}: nothing was masked')
-            elif name.startswith('masked across') and ('Masked 1 triangles' not in out or
-                                                       'Masked 1 triangles' not in shadow):
+            elif name in starsAtH2 and (starCount(out), starCount(shadow)) != (starsAtH2[name], starsAtH2[name]):
+                problems.append(f'{name}: stars skipped {starCount(out)} and {starCount(shadow)}, not {starsAtH2[name]}')
+            elif name.startswith('masked across') and 'Masked 1 simplices of dimension 2' not in general:
                 problems.append(f'{name}: expected exactly one masked triangle')
-            elif name.startswith('cross') and 'triangles' in out:
-                problems.append(f'{name}: the h3 pass masked a triangle')
-            elif name == 'a path link, h2' and ('Masked 2 triangles' not in out or
-                                                       'Masked 2 triangles' not in shadow):
-                # only the star of 01 is skipped, its two triangles past the first
-                problems.append(f'{name}: not the two triangles of the star of 01')
-            elif name.startswith(('a path link, h2', 'equal lengths, stars')) and ('stars' not in out or
-                                                                               'stars' not in shadow):
-                problems.append(f'{name}: no star was skipped')
+            elif name == 'cross-polytope coned, h3' and (3, 1.0, 1.5) not in found:
+                problems.append(f'{name}: the class [1, 1.5) at h3 is missing')
             elif name.startswith(('K5', 'equal lengths at h3')) and \
-                    'tetrahedra' not in run([ROWS, data] + given, work):
+                    'simplices of dimension 3' not in run([ROWS, data] + given, work):
                 # the build without stars: the others skip these stars whole
                 problems.append(f'{name}: no tetrahedron was masked')
-            elif name.endswith('h3, 68') and 'Masked 766480 tetrahedra' not in run([ROWS, data] + given, work):
+            elif name.endswith('h3, 68') and 'Masked 766480 simplices of dimension 3' not in run([ROWS, data] + given, work):
                 problems.append(f'{name}: not the 766,480 masked tetrahedra of K68 without stars')
             elif name in starsAtH3:
                 # the stars skipped at 1.5 and at 1.4, so that the edge at 1.5 is skipped or refused itself
                 low = [x if x != '1.5' else '1.4' for x in given]
                 counts = [starCount(text) for text in (shadow, run([SHADOW, data] + low, work))]
+                if name.startswith('a pendant') and 'Skipped 3 stars, 0 of them' not in shadow:
+                    problems.append(f'{name}: sets were written down, or a star was not skipped')
                 if counts != starsAtH3[name]:
                     problems.append(f'{name}: stars skipped {counts}, not {starsAtH3[name]}')
                 elif 'link, h3' in name and not name.endswith('stars') and \
@@ -649,6 +749,42 @@ def checkMasks():
     return f'{len(cases)} mask cases, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
 
 
+def checkFar():
+    # sparse graphs as the checked build routes them itself: from h2 on they are walked on neighbour rows, also past
+    # 8,192 vertices, and compared with sparse cohomology; a cross-polytope on far vertices bears a class of
+    # degree top at 1, which its first opposite pair kills at 2; and two hubs with long rows over the same 600 vertices,
+    # in pairs, whose links have two vertices: 599 loops at 1, of which 300 end at 2
+    cases = []
+    for top, first in ((2, 40000), (3, 8200), (3, 300), (4, 700)):
+        far = [first + 3 * i for i in range(2 * top + 2)]
+        edges = [(far[j], far[i], 1 if i // 2 != j // 2 else (2 if i < 2 else 9)) for i in range(len(far)) for j in range(i)]
+        cases.append((f'a sphere to h{top} from vertex {first}', edges, top, {(top, 1.0, 2.0)}))
+    hubs = [(h, i, 1) for h in (0, 1) for i in range(2, 602)] + [(i, i + 1, 2) for i in range(2, 602, 2)]
+    for top in (2, 3):
+        cases.append((f'two hubs to h{top}', hubs, top, {(1, 1.0, 2.0), (1, 1.0, math.inf)}))
+    # two joined hubs with 7,000 leaves each, none shared: their degrees alone would refuse the rows; and a 2-sphere
+    leaves = [(0, 1, 0.5)] + [(i % 2, i, 0.5) for i in range(2, 14002)]
+    sphere = [(14002 + i, 14002 + j, 1 if i // 2 != j // 2 else 2) for j in range(6) for i in range(j)]
+    cases.append(('joined hubs that share no leaf', leaves + sphere, 2, {(2, 1.0, 2.0)}))
+    problems = []
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
+        data = os.path.join(work, 'input.txt')
+        for name, edges, top, expected in cases:
+            open(data, 'w').write(''.join(f'{a} {b} {x}\n' for a, b, x in edges))
+            given = [data, '--format', 'edges', '--maxdim', str(top)]
+            out = run([OURS] + given, work)
+            found = bars(os.path.join(work, 'all_intervals'))
+            run([SPARSE] + given, work)
+            if found != bars(os.path.join(work, 'all_intervals')):
+                problems.append(f'{name}: bars differ from sparse cohomology')
+            elif {bar for bar in found if bar[0] > 0} != expected or \
+                    name.startswith('two hubs') and (found[(1, 1.0, 2.0)], found[(1, 1.0, math.inf)]) != (300, 299):
+                problems.append(f'{name}: not the bars {expected}')
+            elif 'Walked on neighbour rows' not in out:
+                problems.append(f'{name}: not walked on neighbour rows')
+    return f'{len(cases)} sparse graphs, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
+
+
 def main():
     cases = int(sys.argv[1]) if len(sys.argv) > 1 else 500
     rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
@@ -658,12 +794,18 @@ def main():
     os.makedirs(SCRATCH, exist_ok=True)
     # the slab plan first: a lost or repeated edge there shows as a wrong bar only on rare inputs
     print(run([os.path.join(BUILD, 'test_slabs.exe')], ROOT).strip())
+    binary = checkBinary(rng)
+    print(binary)
+    failures += not binary.endswith(' 0 failures')
     budget = checkBudget()
     print(budget)
     failures += not budget.endswith(' 0 failures')
     cutoff = checkCutoff(rng)
     print(cutoff)
     failures += not cutoff.endswith(' 0 failures')
+    far = checkFar()
+    print(far)
+    failures += not far.endswith(' 0 failures')
     higher = checkHigherEnd()
     print(higher)
     failures += not higher.endswith(' 0 failures')
@@ -692,6 +834,10 @@ def main():
             shadow = bars(os.path.join(work, 'all_intervals'))
             run([GENERAL, data] + options + extra, work)
             general = bars(os.path.join(work, 'all_intervals'))
+            run([STARS, data] + options + extra, work)
+            stars = bars(os.path.join(work, 'all_intervals'))
+            run([STAR_ROWS, data] + options + extra, work)
+            starRows = bars(os.path.join(work, 'all_intervals'))
             # the default build may take either path, so compare cycles from builds forced each way
             run([DENSE, data] + options + extra + cycles, work)
             dense = bars(os.path.join(work, 'all_intervals'))
@@ -712,6 +858,10 @@ def main():
                 problem = f'shadow and boundary differ: {sorted((shadow - oracle).items())} vs {sorted((oracle - shadow).items())}'
             elif general != oracle:
                 problem = f'general and boundary differ: {sorted((general - oracle).items())} vs {sorted((oracle - general).items())}'
+            elif stars != oracle:
+                problem = f'general with stars and boundary differ: {sorted((stars - oracle).items())} vs {sorted((oracle - stars).items())}'
+            elif starRows != oracle:
+                problem = f'general on rows and boundary differ: {sorted((starRows - oracle).items())} vs {sorted((oracle - starRows).items())}'
             elif dense != oracle:
                 problem = f'dense and boundary differ: {sorted((dense - oracle).items())} vs {sorted((oracle - dense).items())}'
             elif sparse != oracle:
@@ -724,6 +874,16 @@ def main():
                 ripser = ripserBars(run([RIPSER, '--format', 'lower-distance', '--dim', str(maxDim), data], work), maxDim)
                 if ripser != fast:
                     problem = f'ripser differs: {sorted((ripser - fast).items())} vs {sorted((fast - ripser).items())}'
+                # the same matrix in the binary layout both read: integers are exact in float32
+                values = [float(x) for x in re.split(r'[\s,]+', text) if x]
+                writeBinary(os.path.join(work, 'input.bin'), values)
+                run([OURS, os.path.join(work, 'input.bin'), '--format', 'binary', '--maxdim', str(maxDim)] + memory, work)
+                if not problem and bars(os.path.join(work, 'all_intervals')) != fast:
+                    problem = 'binary and text input differ'
+                ripserBinary = ripserBars(run([RIPSER, '--format', 'binary', '--dim', str(maxDim),
+                                               os.path.join(work, 'input.bin')], work), maxDim)
+                if not problem and ripserBinary != fast:
+                    problem = f'ripser on the binary file differs: {sorted((ripserBinary - fast).items())}'
             if problem:
                 failures += 1
                 print(f'case {case}: {" ".join(options + extra + memory)}\n{text}{weights or ""}\n{problem}\n')
