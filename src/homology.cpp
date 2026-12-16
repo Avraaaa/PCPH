@@ -6089,6 +6089,9 @@ private:
 // simplex's youngest facet is its parent, and one with a child is a birth (the cone lemma), so the walk visits every
 // simplex after its facets and never descends from a death; every simplex up to dimension K is reduced, and of the
 // (K+1)-simplices only the children of a live K-simplex, as in the h1 to h3 passes
+// Top fixes K when the code is compiled, so that the arrays of a simplex have a size and the loops over its vertices
+// a length known then; Top = 0 takes K as given
+template <int Top>
 class ActiveHk
 {
 public:
@@ -6096,6 +6099,7 @@ public:
     {
         this->n = n;
         this->top = top;
+        assert(Top == 0 || Top == top);
         words = (n + 63) / 64;
 
         // every edge in filtration order, merged in place from the back as in TriangleStream
@@ -6121,16 +6125,31 @@ public:
         reduced.resize(top + 1);
         inverse.resize(top + 1);
         candidates.assign(static_cast<size_t>(top + 2) * words, 0);
-        limits.assign(top + 2, 0);
-        chain.assign(top + 2, 0);
-        keys.assign(top + 2, 0);
-        indices.assign(top + 2, 0);
-        fresh.assign(top + 2, false);
-        sorted.assign(top + 2, 0);
-        prefix.assign(top + 3, 0);
-        suffix.assign(top + 3, 0);
-        facets.assign(top + 2, 0);
+        if constexpr (Top == 0)
+        {
+            limits.assign(top + 2, 0);
+            chain.assign(top + 2, 0);
+            keys.assign(top + 2, 0);
+            indices.assign(top + 2, 0);
+            fresh.assign(top + 2, false);
+            sorted.assign(top + 2, 0);
+            prefix.assign(top + 3, 0);
+            suffix.assign(top + 3, 0);
+            facets.assign(top + 2, 0);
+        }
         seen.assign(words, 0);
+#if !defined(HOMOLOGY_NO_STARS)
+        if (top >= 2)
+        {
+            star_reached.assign(words, 0);
+            star_apex.assign(n, -1);
+            star_rows.assign(static_cast<size_t>(top + 1) * words, 0);
+        }
+        if (top >= 3)
+        {
+            lower.assign(static_cast<size_t>(n) * words, 0);
+        }
+#endif
     }
 
     // whether the colex index of every simplex up to dimension top fits int64_t: the largest binomial coefficient
@@ -6181,13 +6200,9 @@ public:
                     common[k] = rowU[k] & rowV[k];
                 }
                 limits[1] = words;
-                if (top == 1)
+                if (!addStar(edge.u, edge.v, intervals))
                 {
-                    enumerate(intervals);
-                }
-                else
-                {
-                    walk(1, intervals);
+                    descend(getDepth<1>(), intervals);
                 }
             }
             setBit(before, edge.u, edge.v);
@@ -6214,9 +6229,62 @@ public:
         {
             cout << "Masked " << masked << " simplices of dimension " << top << endl;
         }
+        if (stars > 0)
+        {
+            cout << "Skipped " << stars << " stars, " << written << " of them with sets written down" << endl;
+        }
     }
 
 private:
+    // a depth of the walk: a constant when the top degree is fixed at compile time, so that each depth is compiled on
+    // its own
+    template <int D>
+    using Depth = conditional_t<Top == 0, int, integral_constant<int, D>>;
+    template <class T>
+    using Levels = conditional_t<Top == 0, vector<T>, array<T, Top + 3>>;
+
+    static auto getNext(int d)
+    {
+        return d + 1;
+    }
+
+    template <int D>
+    static auto getNext(integral_constant<int, D>)
+    {
+        return integral_constant<int, D + 1>();
+    }
+
+    int getTop() const
+    {
+        return Top == 0 ? top : Top;
+    }
+
+    // the depth of a child of a top simplex
+    Depth<Top + 1> getLast() const
+    {
+        if constexpr (Top == 0)
+        {
+            return top + 1;
+        }
+        else
+        {
+            return {};
+        }
+    }
+
+    template <int D>
+    static Depth<D> getDepth()
+    {
+        if constexpr (Top == 0)
+        {
+            return D;
+        }
+        else
+        {
+            return {};
+        }
+    }
+
     int n;
     int top;
     int words;
@@ -6239,15 +6307,39 @@ private:
     // the walk, per depth d: the simplex chain[0 .. d] (the edge, then its other vertices descending), its key and
     // colex index, whether it is a birth still the implicit singleton, and the candidates for its children
     vector<uint64_t> candidates;
-    vector<int> limits, chain;
-    vector<int64_t> keys, indices;
-    vector<bool> fresh;
+    Levels<int> limits{}, chain{};
+    Levels<int64_t> keys{}, indices{};
+    Levels<char> fresh{};
     // scratch: the vertices sorted, the colex sums from the front and (shifted) from the back, the facets' indices
-    vector<int> sorted;
-    vector<int64_t> prefix, suffix, facets;
+    Levels<int> sorted{};
+    Levels<int64_t> prefix{}, suffix{}, facets{};
     vector<int64_t> bar, buffer, touched;
     vector<uint64_t> seen;
     int64_t masked = 0;
+    // the edges of the simplices of dimensions 2 to top - 1 that hold a set, as projected for the top ones
+    vector<uint64_t> lower;
+    PivotMap<uint64_t> lower_count;
+    // the whole stars: a smaller one costs the walk less than its test
+#if defined(HOMOLOGY_STAR_MIN)
+    static constexpr int64_t STAR_MIN = HOMOLOGY_STAR_MIN;
+#else
+    static constexpr int64_t STAR_MIN = 4;
+#endif
+    static_assert(STAR_MIN >= 1, "an empty link has no first triangle");
+    static constexpr int STAR_ANCHORS = 3;
+    static constexpr int STAR_TRIES = 2;
+    static constexpr int STAR_PASSES = 8;
+    // stars done without a walk, those of them that were given a set, and the sets
+    int64_t stars = 0, written = 0, installed = 0;
+    vector<uint64_t> star_reached, star_rows;
+    // the apex of the last cone link at each vertex, tried first on the next
+    vector<int> star_apex;
+    // the dismantled link's vertices past the anchor's neighbours, in the order they were reached, each with the
+    // reached vertex that dominated it; and the simplices of the link whose new simplex was given a set
+    vector<pair<int, int>> star_steps;
+    vector<vector<int>> star_written;
+    vector<int> star_simplex, star_vertices;
+    vector<int64_t> star_set;
 
     const uint64_t *getRow(const vector<uint64_t> &bits, int a) const
     {
@@ -6283,15 +6375,22 @@ private:
 
     // the colex index of chain[0 .. d] and of each of its facets, facets[p] without sorted[p]; a simplex above the
     // top has only its facets', as its own may not fit (-1)
-    int64_t getIndices(int d)
+    template <class D>
+    int64_t getIndices(D d)
     {
+        // by insertion: the vertices after the edge's come in descending order
         for (int i = 0; i <= d; i++)
         {
-            sorted[i] = chain[i];
+            int a = chain[d - i];
+            int k = i;
+            for (; k > 0 && sorted[k - 1] > a; k--)
+            {
+                sorted[k] = sorted[k - 1];
+            }
+            sorted[k] = a;
         }
-        sort(sorted.begin(), sorted.begin() + d + 1);
         prefix[0] = 0;
-        for (int i = 0; i <= min(d, top); i++)
+        for (int i = 0; i <= min<int>(d, getTop()); i++)
         {
             prefix[i + 1] = prefix[i] + table.getCoefficient(sorted[i], i + 1);
         }
@@ -6304,7 +6403,7 @@ private:
         {
             facets[p] = prefix[p] + suffix[p + 1];
         }
-        return d <= top ? prefix[d + 1] : -1;
+        return d <= getTop() ? prefix[d + 1] : -1;
     }
 
     // the simplex at depth d is a live class from now on
@@ -6313,6 +6412,582 @@ private:
         reduced[d].assign(indices[d], {keys[d]});
         inverse[d].add(keys[d], indices[d], reduced[d]);
         fresh[d] = false;
+        projectLower(d, indices[d], 1);
+    }
+
+    // idea from: Boissonnat and Pritam (2020), edge domination, and Dey, Fan and Wang (2014), annotation transfer; the
+    // star of the fresh edge uv without its reduction, when its earlier link C (the candidates of depth 1) is taken
+    // apart to a vertex by removing dominated ones (math.md): if no live set of dimension 2 to top
+    // touches an edge uw, vw with w in C, every new simplex past the first triangle has an empty set (M11); if one
+    // does, the sets are written down through the contraction of C that its dismantling gives (M16, M18), and every
+    // later bar is the one the reduction would give, though the sets can differ from its own; whether it was done
+    bool addStar(int u, int v, vector<Interval> &intervals)
+    {
+#if defined(HOMOLOGY_NO_STARS)
+        // the checked build without stars, whose tests still see the masks
+        if (true)
+#else
+        if (getTop() < 2)
+#endif
+        {
+            return false;
+        }
+        const uint64_t *link = getCandidates(1);
+        int start = 0;
+        while (start < words && !link[start])
+        {
+            start++;
+        }
+        int64_t size = 0;
+        bool clear = true;
+        for (int k = start; k < words; k++)
+        {
+            size += popcount(link[k]);
+            clear = clear && !(link[k] & (getAlive(u, k) | getAlive(v, k)));
+        }
+        if (size < STAR_MIN)
+        {
+            return false;
+        }
+        int first = start * 64 + countr_zero(link[start]);
+        int anchor = -1;
+        // h2 alone, with nothing to write, needs only a connected link
+        if (getTop() > 2 || !clear || !isConnected(first, start))
+        {
+            anchor = getContraction(u, v, start, size);
+            if (anchor < 0)
+            {
+                return false;
+            }
+        }
+        // the first triangle kills the new h1 class and leaves R[uv] = R[uw] + R[vw], the same for every w
+        chain[2] = first;
+        addSimplex(getDepth<2>(), intervals);
+        assert(!fresh[1]);
+        stars++;
+        if (!clear)
+        {
+            int64_t had = installed;
+            writeStar(u, v, anchor);
+            written += installed > had;
+        }
+#if defined(HOMOLOGY_SHADOW_SKIP)
+        checkStar(u, v);
+#endif
+        return true;
+    }
+
+    // the word k of the row of a: the edges at a of the live sets of dimensions 2 to top
+    uint64_t getAlive(int a, int k) const
+    {
+        uint64_t row = getRow(projected, a)[k];
+        return getTop() > 2 ? row | getRow(lower, a)[k] : row;
+    }
+
+    // connectivity of the link, by covering it from at most STAR_ANCHORS anchors
+    bool isConnected(int first, int start)
+    {
+        const uint64_t *link = getCandidates(1);
+        fill(star_reached.begin() + start, star_reached.end(), 0);
+        int anchor = first;
+        for (int round = 0; round < STAR_ANCHORS; round++)
+        {
+            const uint64_t *rowA = getRow(before, anchor);
+            star_reached[anchor >> 6] |= uint64_t(1) << (anchor & 63);
+            bool joined = round == 0;
+            int next = -1;
+            for (int k = start; k < words; k++)
+            {
+                joined = joined || (rowA[k] & star_reached[k]);
+                star_reached[k] |= rowA[k] & link[k];
+                uint64_t left = link[k] & ~star_reached[k];
+                if (next < 0 && left)
+                {
+                    next = k * 64 + countr_zero(left);
+                }
+            }
+            if (!joined || next < 0)
+            {
+                return joined;
+            }
+            anchor = next;
+        }
+        return false;
+    }
+
+    // a vertex the link folds onto, with star_steps the order in which its other vertices are added to that vertex's
+    // neighbours, or -1 if none was found
+    int getContraction(int u, int v, int start, int64_t size)
+    {
+        const uint64_t *link = getCandidates(1);
+        star_steps.clear();
+        auto getDegree = [&](int w)
+        {
+            const uint64_t *rowW = getRow(before, w);
+            int64_t degree = 0;
+            for (int k = start; k < words; k++)
+            {
+                degree += popcount(rowW[k] & link[k]);
+            }
+            return degree;
+        };
+        int anchor = -1;
+        int64_t most = -1;
+        for (int hint : {star_apex[u], star_apex[v]})
+        {
+            if (hint >= 0 && ((link[hint >> 6] >> (hint & 63)) & 1) && getDegree(hint) == size - 1)
+            {
+                star_apex[u] = star_apex[v] = hint;
+                return hint;
+            }
+        }
+        for (int k = start; k < words; k++)
+        {
+            for (uint64_t bits = link[k]; bits; bits &= bits - 1)
+            {
+                int w = k * 64 + countr_zero(bits);
+                int64_t degree = getDegree(w);
+                if (degree == size - 1)
+                {
+                    star_apex[u] = star_apex[v] = w;
+                    return w;
+                }
+                if (degree > most)
+                {
+                    most = degree;
+                    anchor = w;
+                }
+            }
+        }
+        const uint64_t *rowA = getRow(before, anchor);
+        for (int k = start; k < words; k++)
+        {
+            star_reached[k] = rowA[k] & link[k];
+        }
+        star_reached[anchor >> 6] |= uint64_t(1) << (anchor & 63);
+        int last = anchor;
+        int64_t left = size - 1 - most;
+        for (int pass = 0; pass < STAR_PASSES; pass++)
+        {
+            bool progress = false;
+            for (int k = start; k < words; k++)
+            {
+                for (uint64_t bits = link[k] & ~star_reached[k]; bits; bits &= bits - 1)
+                {
+                    int w = k * 64 + countr_zero(bits);
+                    int s = getDominating(w, start, anchor, last);
+                    if (s >= 0)
+                    {
+                        last = s;
+                        star_steps.emplace_back(w, s);
+                        star_reached[k] |= uint64_t(1) << (w & 63);
+                        progress = true;
+                        left--;
+                    }
+                }
+            }
+            if (left == 0)
+            {
+                return anchor;
+            }
+            if (!progress)
+            {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    // a reached neighbour of w joined to all its other reached neighbours: the anchor, the last one that dominated,
+    // or one of the first few in order; -1 if none of them is
+    int getDominating(int w, int start, int anchor, int last) const
+    {
+        const uint64_t *rowW = getRow(before, w);
+        auto dominates = [&](int s)
+        {
+            if (!getBit(before, w, s))
+            {
+                return false;
+            }
+            const uint64_t *rowS = getRow(before, s);
+            for (int k = start; k < words; k++)
+            {
+                uint64_t rest = rowW[k] & star_reached[k] & ~rowS[k];
+                if (k == (s >> 6))
+                {
+                    rest &= ~(uint64_t(1) << (s & 63));
+                }
+                if (rest)
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (dominates(anchor))
+        {
+            return anchor;
+        }
+        if (last != anchor && dominates(last))
+        {
+            return last;
+        }
+        int tried = 0;
+        for (int k = start; k < words; k++)
+        {
+            for (uint64_t bits = rowW[k] & star_reached[k]; bits; bits &= bits - 1)
+            {
+                int s = k * 64 + countr_zero(bits);
+                if (tried++ == STAR_TRIES)
+                {
+                    return -1;
+                }
+                if (s != anchor && s != last && dominates(s))
+                {
+                    return s;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // the sets of the new simplices uv + tau, in the order the link grows back from the anchor a: R[uv + tau] =
+    // R[ua + tau] + R[va + tau] for tau without a inside its neighbours, and empty with a; then for a vertex w added
+    // with dominating s, R[uvw + tau] = R[uws + tau] + R[vws + tau] + R[uvs + tau] without s, and empty with s
+    void writeStar(int u, int v, int anchor)
+    {
+        const uint64_t *link = getCandidates(1);
+        star_written.clear();
+        fill(star_reached.begin(), star_reached.end(), 0);
+        const uint64_t *rowA = getRow(before, anchor);
+        for (int k = 0; k < words; k++)
+        {
+            star_reached[k] = rowA[k] & link[k];
+        }
+        star_simplex.clear();
+        spread(u, v, anchor, -1);
+        star_reached[anchor >> 6] |= uint64_t(1) << (anchor & 63);
+        for (auto [w, s] : star_steps)
+        {
+            // the ones that R[uvs + tau] alone or with the others gives
+            size_t count = star_written.size();
+            for (size_t i = 0; i < count; i++)
+            {
+                star_simplex = star_written[i];
+                auto at = find(star_simplex.begin(), star_simplex.end(), s);
+                if (at == star_simplex.end())
+                {
+                    continue;
+                }
+                star_simplex.erase(at);
+                if (!all_of(star_simplex.begin(), star_simplex.end(), [&](int z)
+                            {
+                                return getBit(before, w, z);
+                            }))
+                {
+                    continue;
+                }
+                star_set.clear();
+                addSet(u, v, s, -1);
+                addSet(u, s, w, -1);
+                addSet(v, s, w, -1);
+                write(u, v, w);
+            }
+            // then those where R[uvs + tau] is empty
+            star_simplex.clear();
+            spread(u, v, s, w);
+            star_reached[w >> 6] |= uint64_t(1) << (w & 63);
+        }
+    }
+
+    // star_set += R[a, b, c (if any), star_simplex]; whether that set is not empty
+    bool addSet(int a, int b, int c, int d)
+    {
+        star_vertices.assign({a, b});
+        for (int z : {c, d})
+        {
+            if (z >= 0)
+            {
+                star_vertices.push_back(z);
+            }
+        }
+        star_vertices.insert(star_vertices.end(), star_simplex.begin(), star_simplex.end());
+        int dim = static_cast<int>(star_vertices.size()) - 1;
+        if (dim > getTop())
+        {
+            return false;
+        }
+        int64_t index = getIndex(star_vertices);
+        if (!reduced[dim].contains(index))
+        {
+            return false;
+        }
+        RankSets::toggle(star_set, reduced[dim].at(index), buffer);
+        return true;
+    }
+
+    int64_t getIndex(vector<int> &vertices) const
+    {
+        sort(vertices.begin(), vertices.end());
+        int64_t index = 0;
+        for (size_t i = 0; i < vertices.size(); i++)
+        {
+            index += table.getCoefficient(vertices[i], static_cast<int>(i) + 1);
+        }
+        return index;
+    }
+
+    // gives uv, w (if any) and star_simplex the set star_set, unless it is empty
+    void write(int u, int v, int w)
+    {
+        if (star_set.empty())
+        {
+            return;
+        }
+        star_vertices.assign({u, v});
+        star_vertices.insert(star_vertices.end(), star_simplex.begin(), star_simplex.end());
+        if (w >= 0)
+        {
+            star_vertices.push_back(w);
+        }
+        // only a later step of the dismantling reads them
+        if (!star_steps.empty())
+        {
+            star_written.emplace_back(star_vertices.begin() + 2, star_vertices.end());
+        }
+        int dim = static_cast<int>(star_vertices.size()) - 1;
+        int64_t index = getIndex(star_vertices);
+        assert(!reduced[dim].contains(index));
+        reduced[dim].assign(index, star_set);
+        installed++;
+        for (int64_t y : star_set)
+        {
+            inverse[dim].add(y, index, reduced[dim]);
+        }
+        if (dim == getTop())
+        {
+            listed.emplace(index, 1);
+            project(index, 1);
+        }
+        else
+        {
+            projectLower(dim, index, 1);
+        }
+    }
+
+    // every tau in the reached part of the link with R[u, s, w, tau] or R[v, s, w, tau] not empty (w = -1 for none): all
+    // edges of such a simplex are alive, so tau is grown over the live rows; tau = star_simplex so far
+    void spread(int u, int v, int s, int w)
+    {
+        // uws, vws: the new simplex uvw itself, with the empty tau
+        if (w >= 0)
+        {
+            star_set.clear();
+            if (!reduced[2].contains(getTriangle(u, v, s)))
+            {
+                addSet(u, s, w, -1);
+                addSet(v, s, w, -1);
+                write(u, v, w);
+            }
+        }
+        int dim = w >= 0 ? 3 : 2;
+        if (dim > getTop())
+        {
+            return;
+        }
+        uint64_t *row = star_rows.data();
+        bool sideU = (getAlive(u, s >> 6) >> (s & 63)) & 1;
+        bool sideV = (getAlive(v, s >> 6) >> (s & 63)) & 1;
+        if (!sideU && !sideV)
+        {
+            return;
+        }
+        for (int k = 0; k < words; k++)
+        {
+            uint64_t ends = (sideU ? getAlive(u, k) : 0) | (sideV ? getAlive(v, k) : 0);
+            row[k] = star_reached[k] & ends & getAlive(s, k) & (w >= 0 ? getAlive(w, k) : ~uint64_t(0));
+        }
+        row[s >> 6] &= ~(uint64_t(1) << (s & 63));
+        grow(u, v, s, w, dim, 0);
+    }
+
+    // dim is the dimension of the simplices uvw + tau with one more vertex in tau; an edge of a live simplex is in the
+    // graph, so what grows over live rows is a simplex of the link
+    void grow(int u, int v, int s, int w, int dim, int level)
+    {
+        const uint64_t *row = star_rows.data() + static_cast<size_t>(level) * words;
+        for (int k = 0; k < words; k++)
+        {
+            for (uint64_t bits = row[k]; bits; bits &= bits - 1)
+            {
+                int z = k * 64 + countr_zero(bits);
+                star_simplex.push_back(z);
+                star_set.clear();
+                // with a set on uvs + tau it was written before
+                if (w < 0 || !holds(u, v, s))
+                {
+                    addSet(u, s, w, -1);
+                    addSet(v, s, w, -1);
+                    write(u, v, w);
+                }
+                if (dim < getTop())
+                {
+                    uint64_t *next = star_rows.data() + static_cast<size_t>(level + 1) * words;
+                    for (int m = 0; m < words; m++)
+                    {
+                        next[m] = m < k ? 0 : row[m] & getAlive(z, m);
+                    }
+                    next[k] &= z % 64 == 63 ? 0 : ~uint64_t(0) << (z % 64 + 1);
+                    grow(u, v, s, w, dim + 1, level + 1);
+                }
+                star_simplex.pop_back();
+            }
+        }
+    }
+
+    // whether the new simplex uvs + star_simplex has a set
+    bool holds(int u, int v, int s)
+    {
+        star_vertices.assign({u, v, s});
+        star_vertices.insert(star_vertices.end(), star_simplex.begin(), star_simplex.end());
+        int dim = static_cast<int>(star_vertices.size()) - 1;
+        return reduced[dim].contains(getIndex(star_vertices));
+    }
+
+    int64_t getTriangle(int a, int b, int c)
+    {
+        star_vertices.assign({a, b, c});
+        return getIndex(star_vertices);
+    }
+
+#if defined(HOMOLOGY_SHADOW_SKIP)
+    // the checked build reads the star after all: the sets of the facets of every new simplex must cancel (M10, M16)
+    void checkStar(int u, int v)
+    {
+        star_simplex.clear();
+        checks_left = 20000;
+        checkFrom(u, v, getCandidates(1));
+        checkState(u, v);
+    }
+
+    // every set is in the lists of its keys and, below the top, counted on each of its edges; small states only
+    void checkState(int u, int v)
+    {
+        size_t held = 0;
+        for (int d = 1; d <= getTop(); d++)
+        {
+            held += reduced[d].size();
+        }
+        if (held > 400)
+        {
+            return;
+        }
+        vector<uint64_t> below(lower.size(), 0), above(projected.size(), 0);
+        for (int d = 1; d <= getTop(); d++)
+        {
+            vector<int64_t> indexes, holders;
+            reduced[d].forEachKey([&](int64_t index)
+                                  {
+                                      indexes.push_back(index);
+                                  });
+            for (int64_t index : indexes)
+            {
+                for (int64_t y : reduced[d].at(index))
+                {
+                    if (!inverse[d].contains(y))
+                    {
+                        throw logic_error("a key has no list of its simplices");
+                    }
+                    inverse[d].collect(y, holders, reduced[d]);
+                    if (count(holders.begin(), holders.end(), index) != 1)
+                    {
+                        throw logic_error("a simplex is not once in the list of its key");
+                    }
+                }
+                vector<int> vertices = table.decode(index, d);
+                for (size_t a = 0; a < vertices.size(); a++)
+                {
+                    for (size_t b = a + 1; b < vertices.size(); b++)
+                    {
+                        int x = vertices[a], z = vertices[b];
+                        if (!getBit(before, x, z) && !(min(x, z) == min(u, v) && max(x, z) == max(u, v)))
+                        {
+                            throw logic_error("a set on a simplex that is not there");
+                        }
+                        if (d > 1)
+                        {
+                            setBit(d == getTop() ? above : below, x, z);
+                        }
+                    }
+                }
+            }
+        }
+        // a top simplex may be listed late, when its set is not empty after its own cofacets
+        if (below != lower || above != projected)
+        {
+            throw logic_error("the live edges are not those of the sets");
+        }
+    }
+
+    // a complete graph of 68 points would take minutes: the first simplices of a star only
+    int64_t checks_left = 0;
+
+    void checkFrom(int u, int v, const uint64_t *row)
+    {
+        vector<uint64_t> next(words);
+        for (int k = 0; k < words; k++)
+        {
+            for (uint64_t bits = row[k]; bits; bits &= bits - 1)
+            {
+                if (checks_left-- <= 0)
+                {
+                    return;
+                }
+                int z = k * 64 + countr_zero(bits);
+                star_simplex.push_back(z);
+                int dim = static_cast<int>(star_simplex.size()) + 1;
+                vector<int> all = {u, v};
+                all.insert(all.end(), star_simplex.begin(), star_simplex.end());
+                vector<int64_t> sum;
+                for (size_t p = 0; p < all.size(); p++)
+                {
+                    vector<int> facet = all;
+                    facet.erase(facet.begin() + static_cast<ptrdiff_t>(p));
+                    int64_t index = getIndex(facet);
+                    if (reduced[dim - 1].contains(index))
+                    {
+                        RankSets::toggle(sum, reduced[dim - 1].at(index), buffer);
+                    }
+                }
+                if (!sum.empty())
+                {
+                    throw logic_error("a star written down has a boundary with a set");
+                }
+                if (dim <= getTop())
+                {
+                    for (int m = 0; m < words; m++)
+                    {
+                        next[m] = m > k ? 0 : row[m] & getRow(before, z)[m];
+                    }
+                    next[k] &= (uint64_t(1) << (z & 63)) - 1;
+                    vector<uint64_t> copy = next;
+                    checkFrom(u, v, copy.data());
+                }
+                star_simplex.pop_back();
+            }
+        }
+    }
+#endif
+
+    // the same counts as project, for a simplex of dimension 2 to top - 1 that gains or loses its set
+    void projectLower(int d, int64_t index, int change)
+    {
+#if !defined(HOMOLOGY_NO_STARS)
+        if (d >= 2 && d < getTop())
+        {
+            projectEdges(index, d, change, lower, lower_count);
+        }
+#endif
     }
 
     // the children of the simplex at depth d < top, in ascending order of their new vertex; at depth top - 1, the
@@ -6320,10 +6995,11 @@ private:
     // first child (the anchor y), a child with new vertex z is born and killed at once by its own child through y
     // when yz is before x and no live top simplex has the edge uv or the edge w z, w the last vertex added before z,
     // as every facet of dimension top - 1 holds one of the two disjoint edges
-    void walk(int d, vector<Interval> &intervals)
+    template <class D>
+    void walk(D d, vector<Interval> &intervals)
     {
         const uint64_t *common = getCandidates(d);
-        bool masks = d == top - 1 && top >= 3;
+        const bool masks = d == getTop() - 1 && getTop() >= 3;
         int last = chain[d];
         int anchor = -1;
         for (int k = 0; k < limits[d]; k++)
@@ -6351,7 +7027,7 @@ private:
                 bits &= bits - 1;
                 anchor = anchor < 0 ? z : anchor;
                 chain[d + 1] = z;
-                bool identity = addSimplex(d + 1, intervals);
+                bool identity = addSimplex(getNext(d), intervals);
 #if defined(HOMOLOGY_SHADOW_SKIP)
                 if (expected && !identity)
                 {
@@ -6370,7 +7046,8 @@ private:
 
     // the reduction step for the simplex chain[0 .. e], then its children: the walk below the top, active
     // enumeration at it; whether it changed nothing (born in the top dimension and killed at once, nothing stored)
-    bool addSimplex(int e, vector<Interval> &intervals)
+    template <class D>
+    bool addSimplex(D e, vector<Interval> &intervals)
     {
         int64_t index = getIndices(e);
         int parent = static_cast<int>(find(sorted.begin(), sorted.begin() + e + 1, chain[e]) - sorted.begin());
@@ -6405,6 +7082,7 @@ private:
             if (!bar.empty())
             {
                 sets.assign(indices[e - 1], bar);
+                projectLower(e - 1, indices[e - 1], 1);
                 for (int64_t y : bar)
                 {
                     inverse[e - 1].add(y, indices[e - 1], sets);
@@ -6443,22 +7121,43 @@ private:
         }
         into[limit - 1] &= (uint64_t(1) << (z & 63)) - 1;
         limits[e] = limit;
-        if (e < top)
+        return descend(e, intervals);
+    }
+
+    // below the birth at depth d: the walk under the top, active enumeration at it
+    template <class D>
+    bool descend(D d, vector<Interval> &intervals)
+    {
+        if constexpr (Top == 0)
         {
-            walk(e, intervals);
+            if (d < top)
+            {
+                walk(d, intervals);
+                return false;
+            }
+            return enumerate(intervals);
+        }
+        else if constexpr (D::value < Top)
+        {
+            walk(d, intervals);
             return false;
         }
-        return enumerate(intervals);
+        else
+        {
+            return enumerate(intervals);
+        }
     }
 
     // active enumeration for the top simplex x = chain[0 .. top], just born: step 1, its children with another
     // live facet; step 2, if x is still live, one more child kills it; the others are births above the top
     bool enumerate(vector<Interval> &intervals)
     {
-        const uint64_t *children = getCandidates(top);
-        int limit = limits[top];
-        KeySets &sets = reduced[top];
-        int64_t self = indices[top];
+        const int topDegree = getTop();
+        const int above = topDegree + 1;
+        const uint64_t *children = getCandidates(topDegree);
+        int limit = limits[topDegree];
+        KeySets &sets = reduced[topDegree];
+        int64_t self = indices[topDegree];
         for (int k = 0; k < limit; k++)
         {
             seen[k] = 0;
@@ -6471,7 +7170,7 @@ private:
             {
                 uint64_t all = ~uint64_t(0);
                 uint64_t most = 0;
-                for (int i = 0; i <= top; i++)
+                for (int i = 0; i <= topDegree; i++)
                 {
                     uint64_t row = getRow(projected, chain[i])[k];
                     most = (most & row) | all;
@@ -6480,10 +7179,10 @@ private:
                 for (uint64_t bits = children[k] & most; bits; bits &= bits - 1)
                 {
                     int z = k * 64 + countr_zero(bits);
-                    chain[top + 1] = z;
-                    getIndices(top + 1);
+                    chain[above] = z;
+                    getIndices(getLast());
                     bool others = false;
-                    for (int p = 0; p <= top + 1 && !others; p++)
+                    for (int p = 0; p <= above && !others; p++)
                     {
                         others = sorted[p] != z && sets.contains(facets[p]);
                     }
@@ -6494,34 +7193,34 @@ private:
                     seen[k] |= uint64_t(1) << (z & 63);
                     // a fresh x is not stored, so bar is S, and the first child installs R = S
                     bar.clear();
-                    for (int p = 0; p <= top + 1; p++)
+                    for (int p = 0; p <= above; p++)
                     {
                         if (sets.contains(facets[p]))
                         {
                             RankSets::toggle(bar, sets.at(facets[p]), buffer);
                         }
                     }
-                    if (fresh[top])
+                    if (fresh[topDegree])
                     {
-                        fresh[top] = false;
+                        fresh[topDegree] = false;
                         if (!bar.empty())
                         {
                             sets.assign(self, bar);
                             for (int64_t y : bar)
                             {
-                                inverse[top].add(y, self, sets);
+                                inverse[topDegree].add(y, self, sets);
                             }
                         }
                         continue;
                     }
                     if (!bar.empty())
                     {
-                        resolve(top, -1, intervals);
+                        resolve(topDegree, -1, intervals);
                     }
                 }
             }
         }
-        if (fresh[top] || sets.contains(self))
+        if (fresh[topDegree] || sets.contains(self))
         {
             for (int k = 0; k < limit; k++)
             {
@@ -6530,21 +7229,21 @@ private:
                 {
                     continue;
                 }
-                if (fresh[top])
+                if (fresh[topDegree])
                 {
                     // x is still the singleton {x}, so it simply dies at its own value
-                    fresh[top] = false;
+                    fresh[topDegree] = false;
                     return true;
                 }
-                chain[top + 1] = k * 64 + countr_zero(left);
+                chain[above] = k * 64 + countr_zero(left);
                 bar = sets.at(self);
-                resolve(top, getIndices(top + 1), intervals);
+                resolve(topDegree, getIndices(getLast()), intervals);
                 break;
             }
         }
-        if (fresh[top])
+        if (fresh[topDegree])
         {
-            store(top);
+            store(topDegree);
         }
         if (sets.contains(self))
         {
@@ -6583,6 +7282,7 @@ private:
             if (set.empty())
             {
                 sets.erase(z);
+                projectLower(d, z, -1);
                 if (d == top && listed.contains(z))
                 {
                     listed.erase(z);
@@ -6601,22 +7301,27 @@ private:
     // the edges of a listed top simplex, counted as it is listed and as its set empties
     void project(int64_t index, int change)
     {
-        vector<int> vertices = table.decode(index, top);
+        projectEdges(index, top, change, projected, projected_count);
+    }
+
+    void projectEdges(int64_t index, int d, int change, vector<uint64_t> &plane, PivotMap<uint64_t> &counts)
+    {
+        vector<int> vertices = table.decode(index, d);
         for (size_t a = 0; a < vertices.size(); a++)
         {
             for (size_t b = a + 1; b < vertices.size(); b++)
             {
                 int64_t edge = static_cast<int64_t>(vertices[a]) * n + vertices[b];
-                uint64_t &count = *projected_count.emplace(edge, 0).first;
+                uint64_t &count = *counts.emplace(edge, 0).first;
                 count += change;
                 if (count == 0)
                 {
-                    projected_count.erase(edge);
-                    clearBit(projected, vertices[a], vertices[b]);
+                    counts.erase(edge);
+                    clearBit(plane, vertices[a], vertices[b]);
                 }
                 else if (count == 1 && change > 0)
                 {
-                    setBit(projected, vertices[a], vertices[b]);
+                    setBit(plane, vertices[a], vertices[b]);
                 }
             }
         }
@@ -7781,7 +8486,7 @@ private:
         // past h3, the general pass while every simplex index fits
         if (lastDim > 3)
         {
-            return ActiveHk::fits(n, lastDim) && getBitsetBytes(n, lastDim) <= ACTIVE_BITSET_BYTES ? lastDim : 0;
+            return ActiveHk<0>::fits(n, lastDim) && getBitsetBytes(n, lastDim) <= ACTIVE_BITSET_BYTES ? lastDim : 0;
         }
         // a 4-simplex's index is c(n, 5), whose computation overflows beyond about 9,500 vertices
         if (lastDim == 3 && n > 8192)
@@ -7802,9 +8507,13 @@ private:
     // one adjacency bit per vertex pair in each plane
     static size_t getBitsetBytes(int n, int lastDim)
     {
-        // the general pass past h3 holds the edges before and the projection of its live top simplices
-        size_t planes = lastDim == 1 ? 1 : (lastDim == 2 ? 3 : (lastDim == 3 ? 4 : 2));
+        // the general pass past h3 holds the edges before and the projections of its live simplices, the top ones and
+        // the lower ones
+        size_t planes = lastDim == 1 ? 1 : (lastDim == 2 ? 3 : (lastDim == 3 ? 4 : 3));
 #if defined(HOMOLOGY_GENERAL_ALL)
+        planes = lastDim > 2 ? 3 : 2;
+#endif
+#if defined(HOMOLOGY_NO_STARS) && defined(HOMOLOGY_GENERAL_ALL)
         planes = 2;
 #endif
         return planes * static_cast<size_t>(n) * ((n + 63) / 64) * 8;
@@ -8276,9 +8985,43 @@ private:
         if (pass > 3)
 #endif
         {
-            ActiveHk general(n, pass, std::move(h0.candidates), h0.merges);
-            general.run(intervals);
-            record();
+            auto runGeneral = [&](auto degree)
+            {
+                ActiveHk<degree.value> general(n, pass, std::move(h0.candidates), h0.merges);
+                general.run(intervals);
+                record();
+            };
+            switch (pass)
+            {
+#if defined(HOMOLOGY_GENERAL_ALL)
+            case 1:
+                runGeneral(integral_constant<int, 1>());
+                break;
+            case 2:
+                runGeneral(integral_constant<int, 2>());
+                break;
+            case 3:
+                runGeneral(integral_constant<int, 3>());
+                break;
+#endif
+            case 4:
+                runGeneral(integral_constant<int, 4>());
+                break;
+            case 5:
+                runGeneral(integral_constant<int, 5>());
+                break;
+            case 6:
+                runGeneral(integral_constant<int, 6>());
+                break;
+            case 7:
+                runGeneral(integral_constant<int, 7>());
+                break;
+            case 8:
+                runGeneral(integral_constant<int, 8>());
+                break;
+            default:
+                runGeneral(integral_constant<int, 0>());
+            }
         }
         else if (pass == 1)
         {
