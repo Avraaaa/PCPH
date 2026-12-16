@@ -251,8 +251,8 @@ public:
         }
 
         coefficients.resize(static_cast<size_t>(k) + 1);
-        coefficients[0].resize(static_cast<size_t>(n) + 1, 1);
 
+        // column 0 is all ones, and no index asks for it, so it stays empty
         for (int i = 1; i <= k; i++)
         {
             auto &column = coefficients[i];
@@ -260,7 +260,7 @@ public:
 
             for (size_t v = i; v < column.size(); v++)
             {
-                column[v] = column[v - 1] + coefficients[i - 1][v - 1];
+                column[v] = column[v - 1] + (i == 1 ? 1 : coefficients[i - 1][v - 1]);
             }
         }
     }
@@ -4307,1853 +4307,6 @@ private:
     }
 };
 
-// idea from: Kapulkin and Kershaw, RedZeD (2026), section 3, streaming the lower dimensions and active
-// enumeration in the top one
-// h1 by homology over every triangle, ordered by (rank of youngest edge, third vertex), from the graph of
-// strictly earlier edges; each triangle is then handed to the pass for the dimensions above, which keeps
-// extending the same order: a tetrahedron (x; w, z) with z < w comes right after triangle (x; w)
-class TriangleStream
-{
-public:
-    // sparse keeps the edges as rows of neighbours with their ranks instead of n x n bit planes, for a graph
-    // whose planes would dwarf its edges
-    TriangleStream(int n, vector<pair<double, int64_t>> births, const vector<H0Merge> &merges, bool sparse = false)
-    {
-        this->n = n;
-        this->sparse = sparse;
-        words = (n + 63) / 64;
-
-        // every edge in filtration order, merged in place from the back since tree edges are few
-        size_t count = births.size();
-        edges = std::move(births);
-        edges.resize(count + merges.size());
-        tree.assign(edges.size(), false);
-        size_t k = edges.size();
-        size_t b = count;
-        for (size_t t = merges.size(); t > 0; t--)
-        {
-            pair<double, int64_t> edge(merges[t - 1].edge.value, merges[t - 1].edge.index);
-            while (b > 0 && edges[b - 1] > edge)
-            {
-                edges[--k] = edges[--b];
-            }
-            edges[--k] = edge;
-            tree[k] = true;
-        }
-
-        if (sparse)
-        {
-            buildRows();
-        }
-        else
-        {
-            before.assign(static_cast<size_t>(n) * words, 0);
-        }
-        active.assign(getFlagWords(), 0);
-    }
-
-protected:
-    int n;
-    int words;
-    // every edge in (value, index) order; the position is the edge's rank
-    vector<pair<double, int64_t>> edges;
-    // one bit per vertex pair: edges before the current one
-    vector<uint64_t> before;
-    // the h2 pass's edges with active triangles, on the planes, so that its identity triangles are masked; none for
-    // the h3 pass, which needs every triangle
-    const vector<uint64_t> *skip_listed = nullptr;
-    int64_t masked = 0;
-    // for the h2 mask, from the current third vertex's word on: the earlier neighbours of every third vertex
-    // processed so far in the star (witnessed), and of those whose triangle was listed (obstructed), which the
-    // h2 pass reports in listed_last
-    vector<uint64_t> witnessed, obstructed;
-    bool listed_last = false;
-    // the h2 pass's whole stars skipped past their first triangle, and its scratch rows
-    // a smaller star costs the triangle loop less than the cover; the checked builds lower it, so that small test
-    // inputs skip stars too
-#if defined(HOMOLOGY_STAR_MIN)
-    static constexpr int64_t STAR_MIN = HOMOLOGY_STAR_MIN;
-#else
-    static constexpr int64_t STAR_MIN = 4;
-#endif
-    static_assert(STAR_MIN >= 1, "an empty link has no first triangle");
-    static constexpr int STAR_ANCHORS = 3;
-    // the dominating vertices tried for each vertex of a dismantled link, past the anchor and the last vertex that
-    // dominated, and the passes over the link
-    static constexpr int STAR_TRIES = 2;
-    static constexpr int STAR_PASSES = 8;
-    int64_t stars = 0;
-    vector<uint64_t> star_link, star_reached;
-    // the apex of the last cone link at each vertex, a hint for the next
-    vector<int> star_apex;
-    // planes of edges that a live class touches, which no side uw, vw of a skipped star may hold: the h2 pass's
-    // listed edges; the h3 pass's edges of live h2 sets and of active tetrahedra; none, no stars
-    vector<const vector<uint64_t> *> star_guards;
-    // the h3 pass needs a link without loops, so it proves the link dismantled rather than connected
-    bool star_dismantled = false;
-#if defined(HOMOLOGY_SHADOW_SKIP)
-    bool identity_expected = false;
-    bool identity_seen = false;
-    // inside a star the fast build skips, whose masks it never counts
-    bool in_star = false;
-
-    // the live classes, which a skipped star must leave as they were
-    virtual size_t countLive() const
-    {
-        return 0;
-    }
-
-    // whether a live class touches the edge uv, which a skipped star must not leave behind
-    virtual bool touchesLive(int u, int v) const
-    {
-        (void)u;
-        (void)v;
-        return false;
-    }
-#endif
-
-    // idea from: Bauer, Ripser (2021), apparent pairs, here found a word at a time
-    // the third vertices w in this word of common whose triangle (u, v, w) changes nothing:
-    // with z < w an earlier third vertex and zw before x, the boundary of uvw is that of
-    // the processed uvz, uwz and vwz, so the h1 step finds nothing and uvw is born; no listed side uw, vw and no
-    // listed uvz' with z'w before x leaves step 1 no seed, so the triangle is still the singleton when step 2
-    // finds a leftover, z or another; the flags are read now, so the mask holds only until a triangle that is not
-    // in it
-    uint64_t getIdentities(int u, int v, int k, uint64_t common) const
-    {
-        const vector<uint64_t> &listed = *skip_listed;
-        return common & witnessed[k] & ~(obstructed[k] | getRow(listed, u)[k] | getRow(listed, v)[k]);
-    }
-
-    // the third vertex w was processed: its earlier neighbours witness the later third vertices, and obstruct them
-    // too if its triangle was listed; the first one starts both rows, up to end, past the link's last word
-    void addWitness(int w, bool first, int end)
-    {
-        const uint64_t *rowW = getRow(before, w);
-        for (int k = w >> 6; k < end; k++)
-        {
-            uint64_t row = rowW[k];
-            witnessed[k] = first ? row : witnessed[k] | row;
-            obstructed[k] = (first ? 0 : obstructed[k]) | (listed_last ? row : 0);
-        }
-    }
-
-    // the earlier link C = before[u] & before[v] of a fresh
-    // edge uv, when no side uw, vw with w in C is listed in h2 and C is connected: the first triangle kills the new
-    // h1 class, and every other triangle of the star is then an h2 birth that the star's own tetrahedra kill, as
-    // the presentation <b_w | b_first, b_w + b_z for wz in C> is zero; connectivity is proved by covering C from
-    // at most STAR_ANCHORS anchors, each joined to what the earlier ones reached, else the star is not skipped;
-    // returns the size of C, with first its lowest vertex, or 0; start is C's first nonzero word (words if C is
-    // empty), where the triangle loop may begin, so that an empty or small link is read once
-    int64_t getStar(int u, int v, int &first, int &start)
-    {
-        const uint64_t *rowU = getRow(before, u);
-        const uint64_t *rowV = getRow(before, v);
-        start = 0;
-        while (start < words && !(rowU[start] & rowV[start]))
-        {
-            start++;
-        }
-        int64_t size = 0;
-        for (int k = start; k < words && size < STAR_MIN; k++)
-        {
-            size += popcount(rowU[k] & rowV[k]);
-        }
-        if (size < STAR_MIN)
-        {
-            return 0;
-        }
-        size = 0;
-        first = start * 64 + countr_zero(rowU[start] & rowV[start]);
-        for (int k = start; k < words; k++)
-        {
-            uint64_t common = rowU[k] & rowV[k];
-            for (const vector<uint64_t> *guard : star_guards)
-            {
-                if (common & (getRow(*guard, u)[k] | getRow(*guard, v)[k]))
-                {
-                    return 0;
-                }
-            }
-            star_link[k] = common;
-            star_reached[k] = 0;
-            size += popcount(common);
-        }
-        if (star_dismantled)
-        {
-            // a cone is dismantled at once, and the old anchor of most neighbours would be its first apex: the
-            // apex of the last cone at u or v is tried first, then the scan ends at the first apex (
-            // the grid's links are 99.3% cones, the first apex 77 of 330 vertices in)
-            for (int hint : {star_apex[u], star_apex[v]})
-            {
-                // membership from the rows of u and v: words of star_link before start are stale
-                if (hint >= 0 && getBit(before, u, hint) && getBit(before, v, hint) &&
-                    getLinkDegree(hint, start) == size - 1)
-                {
-                    return getCone(u, v, hint, start, size);
-                }
-            }
-            // the anchor: the vertex of the link with the most neighbours in it
-            int64_t most = -1;
-            int centre = first;
-            for (int k = start; k < words; k++)
-            {
-                for (uint64_t bits = star_link[k]; bits; bits &= bits - 1)
-                {
-                    int w = k * 64 + countr_zero(bits);
-                    int64_t degree = getLinkDegree(w, start);
-                    if (degree == size - 1)
-                    {
-                        return getCone(u, v, w, start, size);
-                    }
-                    if (degree > most)
-                    {
-                        most = degree;
-                        centre = w;
-                    }
-                }
-            }
-            // first stays the lowest vertex: its triangle, processed, has no tetrahedra
-            return isDismantled(centre, start) ? size : 0;
-        }
-        int anchor = first;
-        for (int round = 0; round < STAR_ANCHORS; round++)
-        {
-            const uint64_t *rowA = getRow(before, anchor);
-            star_reached[anchor >> 6] |= uint64_t(1) << (anchor & 63);
-            bool joined = round == 0;
-            int next = -1;
-            for (int k = start; k < words; k++)
-            {
-                joined = joined || (rowA[k] & star_reached[k]);
-                star_reached[k] |= rowA[k] & star_link[k];
-                uint64_t left = star_link[k] & ~star_reached[k];
-                if (next < 0 && left)
-                {
-                    next = k * 64 + countr_zero(left);
-                }
-            }
-            if (!joined)
-            {
-                return 0;
-            }
-            if (next < 0)
-            {
-                return size;
-            }
-            anchor = next;
-        }
-        return 0;
-    }
-
-    int64_t getLinkDegree(int w, int start) const
-    {
-        const uint64_t *rowW = getRow(before, w);
-        int64_t degree = 0;
-        for (int k = start; k < words; k++)
-        {
-            degree += popcount(rowW[k] & star_link[k]);
-        }
-        return degree;
-    }
-
-    // the link of uv is a cone with this apex; remembered at both ends as the next hint
-    int64_t getCone(int u, int v, int apex, int start, int64_t size)
-    {
-#if !defined(NDEBUG)
-        // the old verdict, from the first vertex of most neighbours in the link, which must agree
-        assert(getBit(before, u, apex) && getBit(before, v, apex));
-        int64_t most = -1;
-        int centre = -1;
-        for (int k = start; k < words; k++)
-        {
-            for (uint64_t bits = star_link[k]; bits; bits &= bits - 1)
-            {
-                int w = k * 64 + countr_zero(bits);
-                int64_t degree = getLinkDegree(w, start);
-                if (degree > most)
-                {
-                    most = degree;
-                    centre = w;
-                }
-            }
-        }
-        assert(most == size - 1 && isDismantled(centre, start));
-#endif
-        (void)start;
-        star_apex[u] = apex;
-        star_apex[v] = apex;
-        return size;
-    }
-
-    // idea from: Boissonnat and Pritam (2020), edge domination, here grown into a dismantling:
-    // the closed star of the anchor in the link is a cone; a vertex w whose neighbours M among
-    // the vertices reached so far are all joined to one s in M adds a cone glued along a cone; so if every vertex
-    // of the link is reached, its flag complex is contractible; a few passes, each vertex trying STAR_TRIES vertices
-    // of M as s; failure only means the star is processed
-    bool isDismantled(int anchor, int start)
-    {
-        const uint64_t *rowA = getRow(before, anchor);
-        for (int k = start; k < words; k++)
-        {
-            star_reached[k] = rowA[k] & star_link[k];
-        }
-        star_reached[anchor >> 6] |= uint64_t(1) << (anchor & 63);
-        // the anchor, joined to all of a cone, and the last vertex that dominated are tried first
-        int last = anchor;
-        for (int pass = 0; pass < STAR_PASSES; pass++)
-        {
-            bool progress = false;
-            bool left = false;
-            for (int k = start; k < words; k++)
-            {
-                for (uint64_t bits = star_link[k] & ~star_reached[k]; bits; bits &= bits - 1)
-                {
-                    int w = k * 64 + countr_zero(bits);
-                    if (isDominated(w, start, anchor, last))
-                    {
-                        star_reached[k] |= uint64_t(1) << (w & 63);
-                        progress = true;
-                    }
-                    else
-                    {
-                        left = true;
-                    }
-                }
-            }
-            // a vertex refused early in a pass may be reached later in it, so only an unreached vertex counts
-            if (left)
-            {
-                left = false;
-                for (int k = start; k < words && !left; k++)
-                {
-                    left = (star_link[k] & ~star_reached[k]) != 0;
-                }
-            }
-            if (!left)
-            {
-                return true;
-            }
-            if (!progress)
-            {
-                return false;
-            }
-        }
-        return false;
-    }
-
-    // whether some s joined to w among the vertices reached is joined to all of w's other reached neighbours; s is
-    // the anchor, the last s that dominated (which becomes this one), then the first few in order
-    bool isDominated(int w, int start, int anchor, int &last) const
-    {
-        const uint64_t *rowW = getRow(before, w);
-        auto dominates = [&](int s)
-        {
-            if (!getBit(before, w, s) || !((star_reached[s >> 6] >> (s & 63)) & 1))
-            {
-                return false;
-            }
-            const uint64_t *rowS = getRow(before, s);
-            for (int j = start; j < words; j++)
-            {
-                uint64_t rest = rowW[j] & star_reached[j] & ~rowS[j];
-                if (j == (s >> 6))
-                {
-                    rest &= ~(uint64_t(1) << (s & 63));
-                }
-                if (rest)
-                {
-                    return false;
-                }
-            }
-            return true;
-        };
-        if (dominates(anchor) || (last != anchor && dominates(last)))
-        {
-            last = dominates(anchor) ? anchor : last;
-            return true;
-        }
-        int tried = 0;
-        for (int k = start; k < words && tried < STAR_TRIES; k++)
-        {
-            for (uint64_t candidates = rowW[k] & star_reached[k]; candidates && tried < STAR_TRIES;
-                 candidates &= candidates - 1)
-            {
-                int s = k * 64 + countr_zero(candidates);
-                tried++;
-                if (s != anchor && s != last && dominates(s))
-                {
-                    last = s;
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-    bool sparse = false;
-    // sparse: each vertex's neighbours ascending, with the rank of the edge to each; an edge is before the
-    // current edge x exactly when its rank is below x
-    vector<int64_t> row_start;
-    vector<pair<int, int>> row_entries;
-
-    // visit(x, u, v, w, value, born) for every triangle in order, after its h1 step; born means it is a
-    // birth in dimension two; Stars, for the h2 pass, skips whole stars, and is a template argument
-    // so that the h3 pass's loop carries none of it (5% on cube 2,000 at h3)
-    template <bool Rows, bool Stars, class Visit>
-    void stream(vector<Interval> &intervals, Visit visit)
-    {
-        for (size_t x = 0; x < edges.size(); x++)
-        {
-            auto [value, index] = edges[x];
-            Edge edge = Edge::fromIndex(index, value);
-            int u = edge.u;
-            int v = edge.v;
-            // a new birth edge is the implicit set {x} until a triangle needs it stored
-            bool fresh = !tree[x];
-            if constexpr (Rows)
-            {
-                // the same third vertices in the same ascending order as the planes give
-                const pair<int, int> *i = getRowBegin(u), *iEnd = getRowEnd(u);
-                const pair<int, int> *j = getRowBegin(v), *jEnd = getRowEnd(v);
-                while (i != iEnd && j != jEnd)
-                {
-                    if (i->first < j->first)
-                    {
-                        i = seekVertex(i, iEnd, j->first);
-                        continue;
-                    }
-                    if (j->first < i->first)
-                    {
-                        j = seekVertex(j, jEnd, i->first);
-                        continue;
-                    }
-                    if (static_cast<size_t>(i->second) < x && static_cast<size_t>(j->second) < x)
-                    {
-                        int w = i->first;
-                        bool born = addTriangle<Rows>(static_cast<int64_t>(x), u, v, w, value, fresh, intervals);
-                        visit(static_cast<int64_t>(x), u, v, w, value, born);
-                    }
-                    ++i;
-                    ++j;
-                }
-            }
-            else
-            {
-                const uint64_t *rowU = getRow(before, u);
-                const uint64_t *rowV = getRow(before, v);
-                // a whole star that changes nothing past its first triangle
-                int first = -1;
-                int start = 0;
-                int64_t star = 0;
-#if !defined(HOMOLOGY_NO_STARS)
-                if constexpr (Stars)
-                {
-                    star = fresh && !star_guards.empty() ? getStar(u, v, first, start) : 0;
-                }
-#endif
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                // the checked build processes the star, and checks that only the first triangle changed anything
-                size_t liveBefore = countLive();
-                in_star = star > 0;
-                size_t intervalsAfterFirst = 0;
-#else
-                if (star > 0)
-                {
-                    bool born = addTriangle<Rows>(static_cast<int64_t>(x), u, v, first, value, fresh, intervals);
-                    visit(static_cast<int64_t>(x), u, v, first, value, born);
-                    stars++;
-                    masked += star - 1;
-                    setBit(before, u, v);
-                    continue;
-                }
-#endif
-                // the first third vertex, processed in full, then the anchor of the masks
-                int anchor = -1;
-                int end = words;
-                while (skip_listed && end > start && !(rowU[end - 1] & rowV[end - 1]))
-                {
-                    end--;
-                }
-                for (int k = start; k < words; k++)
-                {
-                    uint64_t common = rowU[k] & rowV[k];
-                    while (common)
-                    {
-                        uint64_t identities = anchor < 0 || !skip_listed ? 0 : getIdentities(u, v, k, common);
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                        // the checked build processes them all, and checks that each certified one is an identity
-                        identity_expected = (identities >> countr_zero(common)) & 1;
-                        masked += !star && identity_expected;
-#else
-                        // the certified third vertices before the next one that is not, which may change the flags
-                        uint64_t ordinary = common & ~identities;
-                        uint64_t skipped = identities & (ordinary ? (ordinary & (~ordinary + 1)) - 1 : ~uint64_t(0));
-                        masked += popcount(skipped);
-                        common &= ~skipped;
-                        if (!common)
-                        {
-                            break;
-                        }
-#endif
-                        int w = k * 64 + countr_zero(common);
-                        common &= common - 1;
-                        listed_last = false;
-                        bool born = addTriangle<Rows>(static_cast<int64_t>(x), u, v, w, value, fresh, intervals);
-                        visit(static_cast<int64_t>(x), u, v, w, value, born);
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                        // a certified triangle is masked in the fast build, which adds no row for it
-                        if (skip_listed && !identity_expected)
-#else
-                        if (skip_listed)
-#endif
-                        {
-                            addWitness(w, anchor < 0, end);
-                        }
-                        anchor = anchor < 0 ? w : anchor;
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                        if (identity_expected && (!born || !identity_seen))
-                        {
-                            throw logic_error("a masked triangle changed the reduction");
-                        }
-                        if (star > 0 && w == first)
-                        {
-                            intervalsAfterFirst = intervals.size();
-                        }
-                        else if (star > 0 && !born)
-                        {
-                            throw logic_error("a skipped star changed h1");
-                        }
-#endif
-                    }
-                }
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                in_star = false;
-                if (star > 0)
-                {
-                    stars++;
-                    masked += star - 1;
-                    if (intervals.size() != intervalsAfterFirst || countLive() != liveBefore || touchesLive(u, v))
-                    {
-                        throw logic_error("a skipped star changed h2 or h3");
-                    }
-                }
-#endif
-            }
-            if (fresh)
-            {
-                storeEdge<Rows>(x, u, v);
-            }
-            if constexpr (!Rows)
-            {
-                setBit(before, u, v);
-            }
-        }
-
-        // what is still referenced by some set is alive
-        inverse_one.forEachKey([&](int64_t y)
-                               {
-                                   intervals.emplace_back(1, edges[y].first, numeric_limits<double>::infinity(),
-                                                          -1, -1, edges[y].second, -1);
-                               });
-    }
-
-    const uint64_t *getRow(const vector<uint64_t> &bits, int a) const
-    {
-        return &bits[static_cast<size_t>(a) * words];
-    }
-
-    bool getBit(const vector<uint64_t> &bits, int a, int b) const
-    {
-        return (bits[static_cast<size_t>(a) * words + (b >> 6)] >> (b & 63)) & 1;
-    }
-
-    void setBit(vector<uint64_t> &bits, int a, int b)
-    {
-        bits[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
-        bits[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
-    }
-
-    void clearBit(vector<uint64_t> &bits, int a, int b)
-    {
-        bits[static_cast<size_t>(a) * words + (b >> 6)] &= ~(uint64_t(1) << (b & 63));
-        bits[static_cast<size_t>(b) * words + (a >> 6)] &= ~(uint64_t(1) << (a & 63));
-    }
-
-    const pair<int, int> *getRowBegin(int a) const
-    {
-        return row_entries.data() + row_start[a];
-    }
-
-    const pair<int, int> *getRowEnd(int a) const
-    {
-        return row_entries.data() + row_start[a + 1];
-    }
-
-    // idea from: Bauer, Ripser (2021), sparse coboundary enumeration
-    // the first entry at or after vertex: most steps are short, and the binary search after a few linear
-    // ones bounds the cost when a hub's long row meets a short one
-    static const pair<int, int> *seekVertex(const pair<int, int> *position, const pair<int, int> *end, int vertex)
-    {
-        for (int step = 0; step < 8 && position != end && position->first < vertex; step++)
-        {
-            ++position;
-        }
-        if (position == end || position->first >= vertex)
-        {
-            return position;
-        }
-        return lower_bound(position, end, vertex, [](const pair<int, int> &entry, int v)
-                           {
-                               return entry.first < v;
-                           });
-    }
-
-    // the rank of edge (a, b), or -1, searched in the shorter row
-    int64_t getRank(int a, int b) const
-    {
-        if (row_start[a + 1] - row_start[a] > row_start[b + 1] - row_start[b])
-        {
-            swap(a, b);
-        }
-        const pair<int, int> *found = lower_bound(getRowBegin(a), getRowEnd(a), b,
-                                                  [](const pair<int, int> &entry, int vertex)
-                                                  {
-                                                      return entry.first < vertex;
-                                                  });
-        return found != getRowEnd(a) && found->first == b ? found->second : -1;
-    }
-
-    // (a, b) is an edge before the current edge x
-    template <bool Rows>
-    bool isBefore(int a, int b, size_t x) const
-    {
-        if constexpr (!Rows)
-        {
-            return getBit(before, a, b);
-        }
-        int64_t rank = getRank(a, b);
-        return rank != -1 && static_cast<size_t>(rank) < x;
-    }
-
-    // a flag per edge: one bit per vertex pair on the planes, one per edge rank on the rows; only edges are
-    // ever flagged
-    size_t getFlagWords() const
-    {
-        return sparse ? (edges.size() + 63) / 64 : static_cast<size_t>(n) * words;
-    }
-
-    template <bool Rows>
-    bool getFlag(const vector<uint64_t> &flags, int a, int b) const
-    {
-        if constexpr (!Rows)
-        {
-            return getBit(flags, a, b);
-        }
-        int64_t rank = getRank(a, b);
-        assert(rank != -1);
-        return (flags[rank >> 6] >> (rank & 63)) & 1;
-    }
-
-    template <bool Rows>
-    void setFlag(vector<uint64_t> &flags, int a, int b)
-    {
-        if constexpr (!Rows)
-        {
-            setBit(flags, a, b);
-            return;
-        }
-        int64_t rank = getRank(a, b);
-        assert(rank != -1);
-        flags[rank >> 6] |= uint64_t(1) << (rank & 63);
-    }
-
-    template <bool Rows>
-    void clearFlag(vector<uint64_t> &flags, int a, int b)
-    {
-        if constexpr (!Rows)
-        {
-            clearBit(flags, a, b);
-            return;
-        }
-        int64_t rank = getRank(a, b);
-        assert(rank != -1);
-        flags[rank >> 6] &= ~(uint64_t(1) << (rank & 63));
-    }
-
-    static int64_t getPair(int a, int b)
-    {
-        return Edge::getIndex(min(a, b), max(a, b));
-    }
-
-    static int64_t getSimplexIndex(array<int, 5> vertices, int size)
-    {
-        sort(vertices.begin(), vertices.begin() + size);
-        int64_t index = 0;
-        for (int k = 0; k < size; k++)
-        {
-            int64_t c = vertices[k];
-            // c(c, k + 1), with the division last only where it stays exact; n is bounded by the bitsets
-            int64_t binomial = c;
-            for (int j = 1; j <= k; j++)
-            {
-                binomial = binomial * (c - j) / (j + 1);
-            }
-            index += binomial;
-        }
-        return index;
-    }
-
-    double getTriangleValue(int64_t key) const
-    {
-        return edges[key / n].first;
-    }
-
-    int64_t getTriangleIndex(int64_t key) const
-    {
-        Edge edge = Edge::fromIndex(edges[key / n].second, 0.0);
-        return getSimplexIndex({edge.u, edge.v, static_cast<int>(key % n), 0}, 3);
-    }
-
-private:
-    vector<bool> tree;
-    // edges with an h1 set
-    vector<uint64_t> active;
-    // h1: edge index -> sorted ranks, and rank -> edge indices
-    KeySets reduced_one;
-    InverseSets inverse_one;
-    vector<int64_t> bar_one, buffer_one, touched_one;
-
-    // idea from: Bauer, Ripser (2021), sorted neighbour lists below the threshold
-    // each row is filled in rank order, then sorted by neighbour
-    void buildRows()
-    {
-        row_start.assign(n + 1, 0);
-        for (auto [value, index] : edges)
-        {
-            Edge edge = Edge::fromIndex(index, value);
-            row_start[edge.u + 1]++;
-            row_start[edge.v + 1]++;
-        }
-        partial_sum(row_start.begin(), row_start.end(), row_start.begin());
-        row_entries.resize(row_start[n]);
-        vector<int64_t> cursor(row_start.begin(), row_start.end() - 1);
-        for (size_t x = 0; x < edges.size(); x++)
-        {
-            Edge edge = Edge::fromIndex(edges[x].second, edges[x].first);
-            row_entries[cursor[edge.u]++] = {edge.v, static_cast<int>(x)};
-            row_entries[cursor[edge.v]++] = {edge.u, static_cast<int>(x)};
-        }
-        for (int a = 0; a < n; a++)
-        {
-            sort(row_entries.begin() + row_start[a], row_entries.begin() + row_start[a + 1]);
-        }
-    }
-
-    template <bool Rows>
-    void storeEdge(size_t x, int u, int v)
-    {
-        reduced_one.assign(edges[x].second, {static_cast<int64_t>(x)});
-        inverse_one.add(static_cast<int64_t>(x), edges[x].second, reduced_one);
-        setFlag<Rows>(active, u, v);
-    }
-
-    // the h1 step for triangle (u, v, w) with youngest edge x; true if it is born in dimension two
-    template <bool Rows>
-    bool addTriangle(int64_t x, int u, int v, int w, double value, bool &fresh, vector<Interval> &intervals)
-    {
-        bool sideU = getFlag<Rows>(active, u, w);
-        bool sideV = getFlag<Rows>(active, v, w);
-        if (fresh)
-        {
-            fresh = false;
-            if (!sideU && !sideV)
-            {
-                // the first triangle kills the new edge at its own value, so nothing is stored
-                return false;
-            }
-            // it also does with active sides: x, the newest rank, is the pivot of {x} + S, so R = S at once
-            bar_one.clear();
-            if (sideU)
-            {
-                bar_one = reduced_one.at(getPair(u, w));
-            }
-            if (sideV)
-            {
-                RankSets::toggle(bar_one, reduced_one.at(getPair(v, w)), buffer_one);
-            }
-            if (!bar_one.empty())
-            {
-                reduced_one.assign(edges[x].second, bar_one);
-                for (int64_t y : bar_one)
-                {
-                    inverse_one.add(y, edges[x].second, reduced_one);
-                }
-                setFlag<Rows>(active, u, v);
-            }
-            return false;
-        }
-        if (sideU || sideV || getFlag<Rows>(active, u, v))
-        {
-            bar_one.clear();
-            if (getFlag<Rows>(active, u, v))
-            {
-                bar_one = reduced_one.at(edges[x].second);
-            }
-            if (sideU)
-            {
-                RankSets::toggle(bar_one, reduced_one.at(getPair(u, w)), buffer_one);
-            }
-            if (sideV)
-            {
-                RankSets::toggle(bar_one, reduced_one.at(getPair(v, w)), buffer_one);
-            }
-            if (!bar_one.empty())
-            {
-                resolveOne<Rows>(value, getSimplexIndex({u, v, w}, 3), intervals);
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // the triangle kills the youngest h1 class in bar_one; every set holding it absorbs bar_one
-    template <bool Rows>
-    void resolveOne(double value, int64_t triangle, vector<Interval> &intervals)
-    {
-        int64_t j = bar_one.back();
-        inverse_one.collect(j, touched_one, reduced_one);
-        for (int64_t z : touched_one)
-        {
-            vector<int64_t> &set = reduced_one.at(z);
-            RankSets::toggle(set, bar_one, buffer_one);
-            // every y in bar_one changed membership in R[z]
-            for (int64_t y : bar_one)
-            {
-                if (y != j)
-                {
-                    if (binary_search(set.begin(), set.end(), y))
-                    {
-                        inverse_one.add(y, z, reduced_one);
-                    }
-                    else
-                    {
-                        inverse_one.remove(y, reduced_one);
-                    }
-                }
-            }
-            if (set.empty())
-            {
-                reduced_one.erase(z);
-                Edge edge = Edge::fromIndex(z, 0.0);
-                clearFlag<Rows>(active, edge.u, edge.v);
-            }
-        }
-        inverse_one.erase(j);
-
-        if (edges[j].first != value)
-        {
-            intervals.emplace_back(1, edges[j].first, value, -1, -1, edges[j].second, triangle);
-        }
-    }
-
-};
-
-// h2 by active enumeration: a new h2 birth forms tetrahedra only with faces that are still active, plus one
-// more while it is active itself
-// the list slot of each vertex pair: a flat array when most pairs are edges, so a lookup is one load
-// and no probe, else a hash map, since a flat array over all pairs would dwarf a sparse graph's edges
-class PairSlots
-{
-public:
-    PairSlots() = default;
-
-    PairSlots(int n, size_t edges)
-    {
-        size_t pairs = static_cast<size_t>(n) * (n - 1) / 2;
-        // then the array is at most half the 16-byte edge list the pass already holds; the cap keeps a graph
-        // with many edges and few triangles from paying for slots it never uses
-        if (pairs <= 2 * edges && pairs * sizeof(int) <= DENSE_BYTES)
-        {
-            dense.assign(pairs, -1);
-        }
-    }
-
-    const int *find(int64_t key) const
-    {
-        if (dense.empty())
-        {
-            return sparse.find(key);
-        }
-        const int *slot = &dense[key];
-        return *slot == -1 ? nullptr : slot;
-    }
-
-    pair<int *, bool> emplace(int64_t key, int value)
-    {
-        if (dense.empty())
-        {
-            return sparse.emplace(key, value);
-        }
-        int *slot = &dense[key];
-        if (*slot != -1)
-        {
-            return {slot, false};
-        }
-        *slot = value;
-        return {slot, true};
-    }
-
-    void erase(int64_t key)
-    {
-        if (dense.empty())
-        {
-            sparse.erase(key);
-            return;
-        }
-        dense[key] = -1;
-    }
-
-private:
-    static constexpr size_t DENSE_BYTES = size_t(16) << 20;
-
-    vector<int> dense;
-    PivotMap<int> sparse;
-};
-
-class ActiveH2 : public TriangleStream
-{
-public:
-    ActiveH2(int n, vector<pair<double, int64_t>> births, const vector<H0Merge> &merges, bool sparse)
-        : TriangleStream(n, std::move(births), merges, sparse)
-    {
-        listed.assign(getFlagWords(), 0);
-        skip_listed = sparse ? nullptr : &listed;
-        if (!sparse)
-        {
-            star_guards = {&listed};
-            witnessed.assign(words, 0);
-            obstructed.assign(words, 0);
-        }
-        star_link.assign(words, 0);
-        star_reached.assign(words, 0);
-        seen.assign(n, 0);
-        seen_bits.assign(words, 0);
-        seeds.resize(n);
-        list_of = PairSlots(n, edges.size());
-    }
-
-    void run(vector<Interval> &intervals)
-    {
-        // one choice per run, so the planes' inner loops carry no test for the rows
-        if (sparse)
-        {
-            runWith<true>(intervals);
-        }
-        else
-        {
-            runWith<false>(intervals);
-        }
-        if (masked > 0)
-        {
-            cout << "Masked " << masked << " triangles" << endl;
-        }
-        if (stars > 0)
-        {
-            cout << "Skipped " << stars << " stars" << endl;
-        }
-    }
-
-#if defined(HOMOLOGY_SHADOW_SKIP)
-    size_t countLive() const override
-    {
-        return reduced_two.size();
-    }
-
-    bool touchesLive(int u, int v) const override
-    {
-        return getBit(listed, u, v);
-    }
-#endif
-
-private:
-    template <bool Rows>
-    void runWith(vector<Interval> &intervals)
-    {
-        stream<Rows, true>(intervals, [&](int64_t x, int u, int v, int w, double value, bool born)
-                     {
-                         if (born)
-                         {
-                             enumerate<Rows>(x * n + w, u, v, w, value, intervals);
-                         }
-                     });
-        inverse_two.forEachKey([&](int64_t y)
-                               {
-                                   intervals.emplace_back(2, getTriangleValue(y), numeric_limits<double>::infinity(),
-                                                          -1, -1, getTriangleIndex(y), -1);
-                               });
-    }
-
-    // edges with active triangles
-    vector<uint64_t> listed;
-    // h2: triangle key (rank of youngest edge * n + third vertex) -> sorted triangle keys, and the inverse
-    KeySets reduced_two;
-    InverseSets inverse_two;
-    // active triangles by edge index: (triangle key, the third vertex)
-    PairSlots list_of;
-    vector<vector<pair<int64_t, int>>> lists;
-    vector<int> free_lists;
-    vector<char> seen;
-    vector<uint64_t> seen_bits;
-    vector<int> seen_vertices;
-    vector<vector<int64_t>> seeds;
-    vector<int64_t> bar, buffer, touched;
-
-    // a tetrahedron (u, v, w, z) has triangle t = (u, v, w) as youngest face exactly when z < w and z is
-    // joined to u, v and w by edges before x
-    template <bool Rows>
-    bool isCoface(int u, int v, int w, int z, size_t x) const
-    {
-        return z < w && isBefore<Rows>(u, z, x) && isBefore<Rows>(v, z, x) && isBefore<Rows>(w, z, x);
-    }
-
-    template <bool Rows>
-    void enumerate(int64_t t, int u, int v, int w, double value, vector<Interval> &intervals)
-    {
-#if defined(HOMOLOGY_SHADOW_SKIP)
-        identity_seen = false;
-#endif
-        size_t x = static_cast<size_t>(t / n);
-        for (int z : seen_vertices)
-        {
-            seen[z] = 0;
-            seen_bits[z >> 6] = 0;
-            seeds[z].clear();
-        }
-        seen_vertices.clear();
-
-        // step 1: tetrahedra with another active face, found through the faces' edges
-        for (auto [a, b] : {pair(u, v), pair(u, w), pair(v, w)})
-        {
-            if (!getFlag<Rows>(listed, a, b))
-            {
-                continue;
-            }
-            for (auto [key, z] : lists[*list_of.find(getPair(a, b))])
-            {
-                if (isCoface<Rows>(u, v, w, z, x))
-                {
-                    if (!seen[z])
-                    {
-                        seen[z] = 1;
-                        seen_bits[z >> 6] |= uint64_t(1) << (z & 63);
-                        seen_vertices.push_back(z);
-                    }
-                    seeds[z].push_back(key);
-                }
-            }
-        }
-
-        // the new triangle is the implicit set {t} until a tetrahedron needs it stored
-        bool fresh = true;
-        auto store = [&]()
-        {
-            if (fresh)
-            {
-                reduced_two.assign(t, {t});
-                inverse_two.add(t, t, reduced_two);
-                fresh = false;
-            }
-        };
-
-        for (int z : seen_vertices)
-        {
-            bar.clear();
-            if (!fresh && reduced_two.contains(t))
-            {
-                bar = reduced_two.at(t);
-            }
-            for (int64_t key : seeds[z])
-            {
-                // a seed that became inactive meanwhile has r = 0
-                if (reduced_two.contains(key))
-                {
-                    RankSets::toggle(bar, reduced_two.at(key), buffer);
-                }
-            }
-            // the first tetrahedron's bar is {t} + S with t the newest key: its pivot is t, a death at t's own
-            // value, after which R[t] = S; so S is installed at once, with the inverse entries the update would
-            // add, and no interval (o3 4,096 H2: 253,563 of these, a fifth of the pass)
-            if (fresh)
-            {
-                fresh = false;
-                if (!bar.empty())
-                {
-                    reduced_two.assign(t, bar);
-                    for (int64_t y : bar)
-                    {
-                        inverse_two.add(y, t, reduced_two);
-                    }
-                }
-                continue;
-            }
-            if (!bar.empty())
-            {
-                resolveTwo<Rows>(value, getSimplexIndex({u, v, w, z}, 4), intervals);
-            }
-        }
-
-        // step 2: if t is still active, one more tetrahedron with t as youngest face kills it
-        if (fresh || reduced_two.contains(t))
-        {
-            int z = findLeftover<Rows>(u, v, w, x);
-            if (z != -1)
-            {
-                if (fresh)
-                {
-                    // t is still the singleton {t}, so it simply dies at its own value
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                    identity_seen = seen_vertices.empty();
-#endif
-                    return;
-                }
-                bar = reduced_two.at(t);
-                resolveTwo<Rows>(value, getSimplexIndex({u, v, w, z}, 4), intervals);
-            }
-        }
-
-        store();
-        if (reduced_two.contains(t))
-        {
-            for (auto [a, b] : {pair(u, v), pair(u, w), pair(v, w)})
-            {
-                addToList<Rows>(getPair(a, b), a, b, t, a == u && b == v ? w : (a == u ? v : u));
-            }
-            listed_last = true;
-        }
-    }
-
-    // the first unseen vertex below w joined to u, v and w by earlier edges
-    template <bool Rows>
-    int findLeftover(int u, int v, int w, size_t x) const
-    {
-        if constexpr (Rows)
-        {
-            const pair<int, int> *i = getRowBegin(u), *iEnd = getRowEnd(u);
-            const pair<int, int> *j = getRowBegin(v), *jEnd = getRowEnd(v);
-            const pair<int, int> *k = getRowBegin(w), *kEnd = getRowEnd(w);
-            while (i != iEnd && j != jEnd && k != kEnd)
-            {
-                int top = max({i->first, j->first, k->first});
-                if (top >= w)
-                {
-                    return -1;
-                }
-                if (i->first < top)
-                {
-                    i = seekVertex(i, iEnd, top);
-                }
-                else if (j->first < top)
-                {
-                    j = seekVertex(j, jEnd, top);
-                }
-                else if (k->first < top)
-                {
-                    k = seekVertex(k, kEnd, top);
-                }
-                else
-                {
-                    if (static_cast<size_t>(i->second) < x && static_cast<size_t>(j->second) < x &&
-                        static_cast<size_t>(k->second) < x && !seen[top])
-                    {
-                        return top;
-                    }
-                    ++i;
-                    ++j;
-                    ++k;
-                }
-            }
-            return -1;
-        }
-        const uint64_t *rowU = getRow(before, u);
-        const uint64_t *rowV = getRow(before, v);
-        const uint64_t *rowW = getRow(before, w);
-        int last = w >> 6;
-        for (int k = 0; k <= last; k++)
-        {
-            uint64_t common = rowU[k] & rowV[k] & rowW[k] & ~seen_bits[k];
-            if (k == last)
-            {
-                common &= (uint64_t(1) << (w & 63)) - 1;
-            }
-            if (common)
-            {
-                return k * 64 + countr_zero(common);
-            }
-        }
-        return -1;
-    }
-
-    template <bool Rows>
-    void resolveTwo(double value, int64_t tetrahedron, vector<Interval> &intervals)
-    {
-        int64_t j = bar.back();
-        inverse_two.collect(j, touched, reduced_two);
-        for (int64_t z : touched)
-        {
-            vector<int64_t> &set = reduced_two.at(z);
-            RankSets::toggle(set, bar, buffer);
-            // every y in bar changed membership in R[z]
-            for (int64_t y : bar)
-            {
-                if (y != j)
-                {
-                    if (binary_search(set.begin(), set.end(), y))
-                    {
-                        inverse_two.add(y, z, reduced_two);
-                    }
-                    else
-                    {
-                        inverse_two.remove(y, reduced_two);
-                    }
-                }
-            }
-            if (set.empty())
-            {
-                reduced_two.erase(z);
-                unlist<Rows>(z);
-            }
-        }
-        inverse_two.erase(j);
-
-        double birth = getTriangleValue(j);
-        if (birth != value)
-        {
-            intervals.emplace_back(2, birth, value, -1, -1, getTriangleIndex(j), tetrahedron);
-        }
-    }
-
-    template <bool Rows>
-    void addToList(int64_t edge, int a, int b, int64_t key, int other)
-    {
-        auto [slot, added] = list_of.emplace(edge, 0);
-        if (added)
-        {
-            if (free_lists.empty())
-            {
-                *slot = static_cast<int>(lists.size());
-                lists.emplace_back();
-            }
-            else
-            {
-                *slot = free_lists.back();
-                free_lists.pop_back();
-            }
-            setFlag<Rows>(listed, a, b);
-        }
-        lists[*slot].emplace_back(key, other);
-    }
-
-    // a triangle that is not listed yet (it died during its own enumeration) is simply not found
-    template <bool Rows>
-    void unlist(int64_t key)
-    {
-        Edge edge = Edge::fromIndex(edges[key / n].second, 0.0);
-        int w = static_cast<int>(key % n);
-        for (auto [a, b] : {pair(edge.u, edge.v), pair(edge.u, w), pair(edge.v, w)})
-        {
-            int64_t pairIndex = getPair(a, b);
-            const int *slot = list_of.find(pairIndex);
-            if (!slot)
-            {
-                continue;
-            }
-            auto &list = lists[*slot];
-            for (size_t k = 0; k < list.size(); k++)
-            {
-                if (list[k].first == key)
-                {
-                    list[k] = list.back();
-                    list.pop_back();
-                    break;
-                }
-            }
-            if (list.empty())
-            {
-                // release the memory, as most lists die small
-                list = vector<pair<int64_t, int>>();
-                free_lists.push_back(*slot);
-                list_of.erase(pairIndex);
-                clearFlag<Rows>(listed, a, b);
-            }
-        }
-    }
-};
-
-// h2 by homology over every tetrahedron, and h3 by active enumeration: a new h3 birth forms 4-simplices only
-// with faces that are still active, plus one more while it is active itself
-class ActiveH3 : public TriangleStream
-{
-public:
-    ActiveH3(int n, vector<pair<double, int64_t>> births, const vector<H0Merge> &merges)
-        : TriangleStream(n, std::move(births), merges)
-    {
-        seen.assign(n, 0);
-        seen_bits.assign(words, 0);
-        seeds.resize(n);
-        projected.assign(static_cast<size_t>(n) * words, 0);
-        projected_two.assign(static_cast<size_t>(n) * words, 0);
-        star_guards = {&projected_two, &projected};
-        star_dismantled = true;
-        star_apex.assign(n, -1);
-        star_link.assign(words, 0);
-        star_reached.assign(words, 0);
-    }
-
-    void run(vector<Interval> &intervals)
-    {
-        stream<false, true>(intervals, [&](int64_t x, int u, int v, int w, double value, bool born)
-               {
-                   addTetrahedra(x * n + w, u, v, w, value, born, intervals);
-               });
-        inverse_two.forEachKey([&](int64_t y)
-                               {
-                                   intervals.emplace_back(2, getTriangleValue(y), numeric_limits<double>::infinity(),
-                                                          -1, -1, getTriangleIndex(y), -1);
-                               });
-        inverse_three.forEachKey([&](int64_t y)
-                                 {
-                                     intervals.emplace_back(3, getTetrahedronValue(y),
-                                                            numeric_limits<double>::infinity(), -1, -1,
-                                                            getTetrahedronIndex(y), -1);
-                                 });
-        if (masked_tetrahedra > 0)
-        {
-            cout << "Masked " << masked_tetrahedra << " tetrahedra" << endl;
-        }
-        if (stars > 0)
-        {
-            cout << "Skipped " << stars << " stars" << endl;
-        }
-    }
-
-#if defined(HOMOLOGY_SHADOW_SKIP)
-    size_t countLive() const override
-    {
-        return reduced_two.size() + reduced_three.size();
-    }
-
-    bool touchesLive(int u, int v) const override
-    {
-        return getBit(projected_two, u, v) || getBit(projected, u, v);
-    }
-#endif
-
-private:
-    // h2: triangle index -> sorted triangle keys (rank of youngest edge * n + third vertex), and the inverse
-    KeySets reduced_two;
-    InverseSets inverse_two;
-    // h3: tetrahedron key (triangle key * n + fourth vertex) -> sorted tetrahedron keys, and the inverse
-    KeySets reduced_three;
-    InverseSets inverse_three;
-    // active tetrahedra by triangle index: (tetrahedron key, the vertex opposite the triangle)
-    PivotMap<size_t> list_of;
-    vector<vector<pair<int64_t, int>>> lists;
-    vector<size_t> free_lists;
-    vector<char> seen;
-    vector<uint64_t> seen_bits;
-    vector<int> seen_vertices;
-    vector<vector<int64_t>> seeds;
-    vector<int64_t> bar, buffer, touched;
-    // one bit per vertex pair on an edge of some active tetrahedron, and how many hold it
-    vector<uint64_t> projected;
-    PivotMap<uint32_t> projected_count;
-    int64_t masked_tetrahedra = 0;
-    // the same for the triangles that hold a live h2 set, with the triangle key of each set
-    vector<uint64_t> projected_two;
-    PivotMap<uint32_t> projected_two_count;
-    PivotMap<int64_t> two_key_of;
-
-    double getTetrahedronValue(int64_t key) const
-    {
-        return edges[key / n / n].first;
-    }
-
-    array<int, 4> getTetrahedron(int64_t key) const
-    {
-        int64_t triangle = key / n;
-        Edge edge = Edge::fromIndex(edges[triangle / n].second, 0.0);
-        return {edge.u, edge.v, static_cast<int>(triangle % n), static_cast<int>(key % n)};
-    }
-
-    int64_t getTetrahedronIndex(int64_t key) const
-    {
-        auto [u, v, w, z] = getTetrahedron(key);
-        return getSimplexIndex({u, v, w, z}, 4);
-    }
-
-    // the faces of (u, v, w, z) and the vertex opposite each
-    static array<pair<int64_t, int>, 4> getFaces(int u, int v, int w, int z)
-    {
-        return {pair(getSimplexIndex({u, v, w}, 3), z), pair(getSimplexIndex({u, v, z}, 3), w),
-                pair(getSimplexIndex({u, w, z}, 3), v), pair(getSimplexIndex({v, w, z}, 3), u)};
-    }
-
-    void storeTriangle(int64_t t, int64_t index)
-    {
-        two_key_of.emplace(index, t);
-        projectTwo(t, 1);
-        reduced_two.assign(index, {t});
-        inverse_two.add(t, index, reduced_two);
-    }
-
-    // every tetrahedron (u, v, w, z) with triangle t = (u, v, w) as youngest face: z < w, joined to u, v and w
-    // by earlier edges, in ascending order of z
-    void addTetrahedra(int64_t t, int u, int v, int w, double value, bool born, vector<Interval> &intervals)
-    {
-        int64_t index = getSimplexIndex({u, v, w}, 3);
-        // a new h2 birth is the implicit set {t} until a tetrahedron needs it stored
-        bool fresh = born;
-        const uint64_t *rowU = getRow(before, u);
-        const uint64_t *rowV = getRow(before, v);
-        const uint64_t *rowW = getRow(before, w);
-        const uint64_t *rowP = getRow(projected, w);
-        // the first fourth vertex, processed in full, then the anchor of the masks
-        int anchor = -1;
-        int last = w >> 6;
-        for (int k = 0; k <= last; k++)
-        {
-            uint64_t common = rowU[k] & rowV[k] & rowW[k];
-            if (k == last)
-            {
-                common &= (uint64_t(1) << (w & 63)) - 1;
-            }
-            while (common)
-            {
-                uint64_t identities = anchor < 0 || getBit(projected, u, v)
-                                          ? 0
-                                          : common & getRow(before, anchor)[k] & ~rowP[k];
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                // the checked build processes them all, and checks that each certified one is an identity
-                bool expected = (identities >> countr_zero(common)) & 1;
-                masked_tetrahedra += !in_star && expected;
-#else
-                // the certified fourth vertices before the next one that is not, which may change the bits
-                uint64_t ordinary = common & ~identities;
-                uint64_t skipped = identities & (ordinary ? (ordinary & (~ordinary + 1)) - 1 : ~uint64_t(0));
-                masked_tetrahedra += popcount(skipped);
-                common &= ~skipped;
-                if (!common)
-                {
-                    break;
-                }
-#endif
-                int z = k * 64 + countr_zero(common);
-                common &= common - 1;
-                anchor = anchor < 0 ? z : anchor;
-                bool identity = addTetrahedron(t, index, u, v, w, z, value, fresh, intervals);
-#if defined(HOMOLOGY_SHADOW_SKIP)
-                if (expected && !identity)
-                {
-                    throw logic_error("a masked tetrahedron changed the reduction");
-                }
-#else
-                (void)identity;
-#endif
-            }
-        }
-        if (fresh)
-        {
-            storeTriangle(t, index);
-        }
-    }
-
-    // the h2 step for tetrahedron (u, v, w, z), then active enumeration if it is born in dimension three; whether it
-    // changed nothing: born in h3 and killed at once by a leftover, with no seed
-    // idea from: Bauer, Ripser (2021), apparent pairs, here certified by two opposite edges: the
-    // tetrahedra after the first that have the anchor y as fifth vertex, with yz before x, and no active tetrahedron
-    // on uv or on wz, are such identities; the other four faces of (u, v, w, z, y) come earlier, so the h2 step
-    // finds a boundary of zero image, and every triangular face holds uv or wz, so no face has an active tetrahedron
-    // to seed, and y is a leftover
-    bool addTetrahedron(int64_t t, int64_t index, int u, int v, int w, int z, double value, bool &fresh,
-                        vector<Interval> &intervals)
-    {
-        auto faces = getFaces(u, v, w, z);
-        bool others = false;
-        for (int k = 1; k < 4; k++)
-        {
-            others = others || reduced_two.contains(faces[k].first);
-        }
-        if (fresh)
-        {
-            fresh = false;
-            if (!others)
-            {
-                // the first tetrahedron kills the new triangle at its own value, so nothing is stored
-                return false;
-            }
-            // it also does with other live faces: t, the newest key, is the pivot of {t} + S, so R = S at once
-            assert(faces[0].first == index);
-            bar.clear();
-            for (int k = 1; k < 4; k++)
-            {
-                if (reduced_two.contains(faces[k].first))
-                {
-                    RankSets::toggle(bar, reduced_two.at(faces[k].first), buffer);
-                }
-            }
-            if (!bar.empty())
-            {
-                two_key_of.emplace(index, t);
-                projectTwo(t, 1);
-                reduced_two.assign(index, bar);
-                for (int64_t y : bar)
-                {
-                    inverse_two.add(y, index, reduced_two);
-                }
-            }
-            return false;
-        }
-        if (others || reduced_two.contains(index))
-        {
-            bar.clear();
-            for (auto [face, opposite] : faces)
-            {
-                if (reduced_two.contains(face))
-                {
-                    RankSets::toggle(bar, reduced_two.at(face), buffer);
-                }
-            }
-            if (!bar.empty())
-            {
-                resolveTwo(value, getSimplexIndex({u, v, w, z}, 4), intervals);
-                return false;
-            }
-        }
-        return enumerate(t * n + z, u, v, w, z, faces, value, intervals);
-    }
-
-    // the tetrahedron kills the youngest h2 class in bar; every set holding it absorbs bar
-    void resolveTwo(double value, int64_t tetrahedron, vector<Interval> &intervals)
-    {
-        int64_t j = bar.back();
-        inverse_two.collect(j, touched, reduced_two);
-        for (int64_t z : touched)
-        {
-            vector<int64_t> &set = reduced_two.at(z);
-            RankSets::toggle(set, bar, buffer);
-            // every y in bar changed membership in R[z]
-            for (int64_t y : bar)
-            {
-                if (y != j)
-                {
-                    if (binary_search(set.begin(), set.end(), y))
-                    {
-                        inverse_two.add(y, z, reduced_two);
-                    }
-                    else
-                    {
-                        inverse_two.remove(y, reduced_two);
-                    }
-                }
-            }
-            if (set.empty())
-            {
-                reduced_two.erase(z);
-                projectTwo(*two_key_of.find(z), -1);
-                two_key_of.erase(z);
-            }
-        }
-        inverse_two.erase(j);
-
-        double birth = getTriangleValue(j);
-        if (birth != value)
-        {
-            intervals.emplace_back(2, birth, value, -1, -1, getTriangleIndex(j), tetrahedron);
-        }
-    }
-
-    // a 4-simplex (u, v, w, z, y) has tetrahedron (u, v, w, z) as youngest face exactly when y < z and y is
-    // joined to all four by edges before x
-    bool isCoface(int u, int v, int w, int z, int y) const
-    {
-        return y < z && getBit(before, u, y) && getBit(before, v, y) && getBit(before, w, y) && getBit(before, z, y);
-    }
-
-    // whether s was born and died at once, with no seed: a fresh s at step 2 had none, as a seed stores it
-    bool enumerate(int64_t s, int u, int v, int w, int z, const array<pair<int64_t, int>, 4> &faces, double value,
-                   vector<Interval> &intervals)
-    {
-        for (int y : seen_vertices)
-        {
-            seen[y] = 0;
-            seen_bits[y >> 6] = 0;
-            seeds[y].clear();
-        }
-        seen_vertices.clear();
-
-        // step 1: 4-simplices with another active face, found through the faces' triangles
-        for (auto [face, opposite] : faces)
-        {
-            const size_t *slot = list_of.find(face);
-            if (!slot)
-            {
-                continue;
-            }
-            for (auto [key, y] : lists[*slot])
-            {
-                if (isCoface(u, v, w, z, y))
-                {
-                    if (!seen[y])
-                    {
-                        seen[y] = 1;
-                        seen_bits[y >> 6] |= uint64_t(1) << (y & 63);
-                        seen_vertices.push_back(y);
-                    }
-                    seeds[y].push_back(key);
-                }
-            }
-        }
-
-        // the new tetrahedron is the implicit set {s} until a 4-simplex needs it stored
-        bool fresh = true;
-        auto store = [&]()
-        {
-            if (fresh)
-            {
-                reduced_three.assign(s, {s});
-                inverse_three.add(s, s, reduced_three);
-                fresh = false;
-            }
-        };
-
-        for (int y : seen_vertices)
-        {
-            bar.clear();
-            if (!fresh && reduced_three.contains(s))
-            {
-                bar = reduced_three.at(s);
-            }
-            for (int64_t key : seeds[y])
-            {
-                // a seed that became inactive meanwhile has r = 0
-                if (reduced_three.contains(key))
-                {
-                    RankSets::toggle(bar, reduced_three.at(key), buffer);
-                }
-            }
-            // the first 4-simplex installs R[s] = S at once, as in the h2 pass
-            if (fresh)
-            {
-                fresh = false;
-                if (!bar.empty())
-                {
-                    reduced_three.assign(s, bar);
-                    for (int64_t x : bar)
-                    {
-                        inverse_three.add(x, s, reduced_three);
-                    }
-                }
-                continue;
-            }
-            if (!bar.empty())
-            {
-                resolveThree(value, getSimplexIndex({u, v, w, z, y}, 5), intervals);
-            }
-        }
-
-        // step 2: if s is still active, one more 4-simplex with s as youngest face kills it
-        if (fresh || reduced_three.contains(s))
-        {
-            int y = findLeftover(u, v, w, z);
-            if (y != -1)
-            {
-                if (fresh)
-                {
-                    // s is still the singleton {s}, so it simply dies at its own value
-                    return true;
-                }
-                bar = reduced_three.at(s);
-                resolveThree(value, getSimplexIndex({u, v, w, z, y}, 5), intervals);
-            }
-        }
-
-        store();
-        if (reduced_three.contains(s))
-        {
-            for (auto [face, opposite] : faces)
-            {
-                addToList(face, s, opposite);
-            }
-            project(s, 1);
-        }
-        return false;
-    }
-
-    // the three edges of a triangle that holds a live h2 set, counted as the set is stored and as it is erased
-    void projectTwo(int64_t key, int change)
-    {
-        Edge edge = Edge::fromIndex(edges[key / n].second, 0.0);
-        int w = static_cast<int>(key % n);
-        for (auto [a, b] : {pair(edge.u, edge.v), pair(edge.u, w), pair(edge.v, w)})
-        {
-            int64_t pairKey = static_cast<int64_t>(min(a, b)) * n + max(a, b);
-            uint32_t &count = *projected_two_count.emplace(pairKey, 0).first;
-            count += change;
-            if (count == 0)
-            {
-                projected_two_count.erase(pairKey);
-                clearBit(projected_two, a, b);
-            }
-            else if (count == 1 && change > 0)
-            {
-                setBit(projected_two, a, b);
-            }
-        }
-    }
-
-    // the six edges of an active tetrahedron, counted as it is listed and again as it is unlisted
-    void project(int64_t key, int change)
-    {
-        array<int, 4> t = getTetrahedron(key);
-        for (int a = 0; a < 4; a++)
-        {
-            for (int b = a + 1; b < 4; b++)
-            {
-                int64_t edge = static_cast<int64_t>(min(t[a], t[b])) * n + max(t[a], t[b]);
-                uint32_t &count = *projected_count.emplace(edge, 0).first;
-                count += change;
-                if (count == 0)
-                {
-                    projected_count.erase(edge);
-                    clearBit(projected, t[a], t[b]);
-                }
-                else if (count == 1 && change > 0)
-                {
-                    setBit(projected, t[a], t[b]);
-                }
-            }
-        }
-    }
-
-    // the first unseen vertex below z joined to u, v, w and z by earlier edges
-    int findLeftover(int u, int v, int w, int z) const
-    {
-        const uint64_t *rowU = getRow(before, u);
-        const uint64_t *rowV = getRow(before, v);
-        const uint64_t *rowW = getRow(before, w);
-        const uint64_t *rowZ = getRow(before, z);
-        int last = z >> 6;
-        for (int k = 0; k <= last; k++)
-        {
-            uint64_t common = rowU[k] & rowV[k] & rowW[k] & rowZ[k] & ~seen_bits[k];
-            if (k == last)
-            {
-                common &= (uint64_t(1) << (z & 63)) - 1;
-            }
-            if (common)
-            {
-                return k * 64 + countr_zero(common);
-            }
-        }
-        return -1;
-    }
-
-    void resolveThree(double value, int64_t simplex, vector<Interval> &intervals)
-    {
-        int64_t j = bar.back();
-        inverse_three.collect(j, touched, reduced_three);
-        for (int64_t z : touched)
-        {
-            vector<int64_t> &set = reduced_three.at(z);
-            RankSets::toggle(set, bar, buffer);
-            // every y in bar changed membership in R[z]
-            for (int64_t y : bar)
-            {
-                if (y != j)
-                {
-                    if (binary_search(set.begin(), set.end(), y))
-                    {
-                        inverse_three.add(y, z, reduced_three);
-                    }
-                    else
-                    {
-                        inverse_three.remove(y, reduced_three);
-                    }
-                }
-            }
-            if (set.empty())
-            {
-                reduced_three.erase(z);
-                unlist(z);
-            }
-        }
-        inverse_three.erase(j);
-
-        double birth = getTetrahedronValue(j);
-        if (birth != value)
-        {
-            intervals.emplace_back(3, birth, value, -1, -1, getTetrahedronIndex(j), simplex);
-        }
-    }
-
-    void addToList(int64_t face, int64_t key, int opposite)
-    {
-        auto [slot, added] = list_of.emplace(face, 0);
-        if (added)
-        {
-            if (free_lists.empty())
-            {
-                *slot = lists.size();
-                lists.emplace_back();
-            }
-            else
-            {
-                *slot = free_lists.back();
-                free_lists.pop_back();
-            }
-        }
-        lists[*slot].emplace_back(key, opposite);
-    }
-
-    // a tetrahedron that is not listed yet (it died during its own enumeration) is simply not found, and was never
-    // counted on its edges
-    void unlist(int64_t key)
-    {
-        auto [u, v, w, z] = getTetrahedron(key);
-        bool listed = false;
-        for (auto [face, opposite] : getFaces(u, v, w, z))
-        {
-            const size_t *slot = list_of.find(face);
-            if (!slot)
-            {
-                continue;
-            }
-            auto &list = lists[*slot];
-            for (size_t k = 0; k < list.size(); k++)
-            {
-                if (list[k].first == key)
-                {
-                    list[k] = list.back();
-                    list.pop_back();
-                    listed = true;
-                    break;
-                }
-            }
-            if (list.empty())
-            {
-                // release the memory, as most lists die small
-                list = vector<pair<int64_t, int>>();
-                free_lists.push_back(*slot);
-                list_of.erase(face);
-            }
-        }
-        if (listed)
-        {
-            project(key, -1);
-        }
-    }
-};
-
 // idea from: Kapulkin and Kershaw, RedZeD (2026), sections 2 and 3, active enumeration, with one static order
 // for any top degree K: the simplices whose youngest edge
 // is x = uv form a tree, whose children add a vertex below the others joined to all of them by edges before x; a
@@ -6176,7 +4329,7 @@ public:
         assert(Top == 0 || Top == top);
         words = Rows ? 0 : (n + 63) / 64;
 
-        // every edge in filtration order, merged in place from the back as in TriangleStream
+        // every edge in filtration order, merged in place from the back
         size_t count = births.size();
         edges = std::move(births);
         edges.resize(count + merges.size());
@@ -6211,20 +4364,14 @@ public:
             alive_facets.assign(top + 2, 0);
             suspects.assign(top + 2, 0);
         }
-#if !defined(HOMOLOGY_NO_STARS)
-        if (top >= 2)
-        {
-            star_apex.assign(n, -1);
-        }
-#endif
         if constexpr (Rows)
         {
             buildRows();
             places.assign(n, -1);
-            for (vector<uint64_t> *flags : {&sides_of, &lower_of, &projected_of})
-            {
-                flags->assign((edges.size() + 63) / 64, 0);
-            }
+            size_t flag_words = (edges.size() + 63) / 64;
+            projected_of.assign(flag_words, 0);
+            sides_of.assign(top > 1 ? flag_words : 0, 0);
+            lower_of.assign(top > 2 ? flag_words : 0, 0);
         }
         else
         {
@@ -6397,7 +4544,8 @@ private:
     vector<uint64_t> before, projected;
     // Rows: each vertex's neighbours in ascending order with the rank of the edge; the same planes' bits by rank, for
     // all edges; and the vertices of the current star, with the place of each vertex in it or -1
-    vector<int64_t> row_start;
+    // two entries an edge, and ranks are ints, so a start fits 32 bits
+    vector<uint32_t> row_start;
     vector<pair<int, int>> row_entries;
     vector<uint64_t> sides_of, lower_of, projected_of;
     vector<int> names, places;
@@ -6492,23 +4640,23 @@ private:
     }
 
     // idea from: Bauer, Ripser (2021), sorted neighbour lists below the threshold
+    // each row is filled from its end, so that its start needs no second array
     void buildRows()
     {
         row_start.assign(n + 1, 0);
         for (auto [value, index] : edges)
         {
             Edge edge = Edge::fromIndex(index, value);
-            row_start[edge.u + 1]++;
-            row_start[edge.v + 1]++;
+            row_start[edge.u]++;
+            row_start[edge.v]++;
         }
         partial_sum(row_start.begin(), row_start.end(), row_start.begin());
         row_entries.resize(row_start[n]);
-        vector<int64_t> cursor(row_start.begin(), row_start.end() - 1);
         for (size_t x = 0; x < edges.size(); x++)
         {
             Edge edge = Edge::fromIndex(edges[x].second, edges[x].first);
-            row_entries[cursor[edge.u]++] = {edge.v, static_cast<int>(x)};
-            row_entries[cursor[edge.v]++] = {edge.u, static_cast<int>(x)};
+            row_entries[--row_start[edge.u]] = {edge.v, static_cast<int>(x)};
+            row_entries[--row_start[edge.v]] = {edge.u, static_cast<int>(x)};
         }
         for (int a = 0; a < n; a++)
         {
@@ -6782,16 +4930,21 @@ private:
             start++;
         }
         int64_t size = 0;
-        bool clear = true;
         for (int k = start; k < words; k++)
         {
             size += popcount(link[k]);
-            clear = clear && !(link[k] & (getAlive(u, k) | getAlive(v, k)));
         }
         if (size < STAR_MIN)
         {
             return false;
         }
+        // only now, as most links of a thin graph end here
+        uint64_t alive_sides = 0;
+        for (int k = start; k < words; k++)
+        {
+            alive_sides |= link[k] & (getAlive(u, k) | getAlive(v, k));
+        }
+        bool clear = !alive_sides;
         int first = start * 64 + countr_zero(link[start]);
         int anchor = -1;
         // h2 alone, with nothing to write, needs only a connected link
@@ -6922,6 +5075,11 @@ private:
         };
         int anchor = -1;
         int64_t most = -1;
+        // at h2 few stars come here, and most graphs have none
+        if (star_apex.empty())
+        {
+            star_apex.assign(n, -1);
+        }
         int &apexU = star_apex[getName(u)], &apexV = star_apex[getName(v)];
         for (int hint : {apexU, apexV})
         {
@@ -8685,6 +6843,7 @@ class Coboundary
 {
     // the planes of the h2 and h3 passes: 128 MB covers about 19,000 vertices in h2
     static constexpr size_t ACTIVE_BITSET_BYTES = size_t(128) << 20;
+    static constexpr size_t WIDE_EDGES = 16;
     // the most edges one slab of a streamed h1 pass holds, 16 bytes each, and the fewest a memory budget may
     // leave it: below that the passes over the pairs cost more than the memory they save
 #if defined(HOMOLOGY_SLAB_EDGES)
@@ -9113,34 +7272,28 @@ private:
         {
             return 0;
         }
-        // past h3, the general pass while every simplex index fits
-        if (lastDim > 3)
+        // from h2 on, the general pass while every simplex index fits; past the cap its planes
+        // do not fit, and getActivePass takes neighbour rows
+        if (lastDim > 1)
         {
             return ActiveHk<0>::fits(n, lastDim) ? lastDim : 0;
-        }
-        // the index of a tetrahedron is below c(n, 4)
-        if (lastDim == 3 && !ActiveHk<0>::fits(n, 3))
-        {
-            return 0;
         }
         // the streamed h1 pass has one plane of n^2 bits, a thirty-second of the distance matrix that dense
         // cohomology would build instead, so it has no cap of its own (canStream weighs it against the edges);
         // a sparse input past the cap keeps sparse cohomology, whose search starts from the shorter neighbour
         // list where active h1 would scan the live lists of both ends
-        if (lastDim == 1 && streamed)
+        if (streamed)
         {
             return 1;
         }
-        // past the cap the planes do not fit, and from h3 on getActivePass takes neighbour rows
-        return lastDim < 3 && getBitsetBytes(n, lastDim) > ACTIVE_BITSET_BYTES ? 0 : lastDim;
+        return getBitsetBytes(n, 1) > ACTIVE_BITSET_BYTES ? 0 : 1;
     }
 
     // one adjacency bit per vertex pair in each plane
     static size_t getBitsetBytes(int n, int lastDim)
     {
         // the general pass holds the edges before, and those of its live simplices: the top ones, from h2 on the edges
-        // with a set themselves, and from h3 on the ones between; the passes for h2 and h3 hold
-        // as many
+        // with a set themselves, and from h3 on the ones between
         size_t planes = lastDim == 1 ? 1 : min(lastDim + 1, 4);
 #if defined(HOMOLOGY_GENERAL_ALL)
         planes = min(lastDim + 1, 4);
@@ -9148,7 +7301,7 @@ private:
         return planes * static_cast<size_t>(n) * ((n + 63) / 64) * 8;
     }
 
-    // 0 for cohomology, else the top dimension of the homology pass that replaces it; rows says the h2 pass
+    // 0 for cohomology, else the top dimension of the homology pass that replaces it; rows says the pass
     // keeps its edges as neighbour rows rather than bit planes
     static int getActivePass(int n, const Options &options, vector<Cycle> *cycles, const H0Result &h0, bool &rows)
     {
@@ -9168,26 +7321,22 @@ private:
             return lastDim;
         }
 #endif
-        // on a sparse graph the bits must not dwarf the edge list itself; the h2 pass then reads rows instead; but a
+        // on a sparse graph the bits must not dwarf the edge list itself; the pass then reads rows instead; but a
         // graph that withholding thinned keeps the planes while they fit in the edges it held before (
         // cube 1,000 to h3 keeps 5,934 of 375,863 edges, and its 0.5 MB of planes reduce in 2.7 ms, not 19.5)
         size_t bits = getBitsetBytes(n, lastDim);
-        // the h3 pass on planes takes the index of a 4-simplex, c(n, 5), which overflows past about 9,500 vertices
-        bool capped = bits > ACTIVE_BITSET_BYTES || (lastDim == 3 && n > 8192);
-        if (capped || (bits > 4 * sizeof(Entry) * edges && bits > sizeof(Entry) * h0.withheld_from))
+        if (bits > ACTIVE_BITSET_BYTES || (bits > 4 * sizeof(Entry) * edges && bits > sizeof(Entry) * h0.withheld_from))
         {
-#if defined(HOMOLOGY_GENERAL_ALL)
             rows = lastDim >= 2 && fitsStars(n, lastDim, h0);
-#else
-            rows = lastDim == 2 || (lastDim > 2 && fitsStars(n, lastDim, h0));
-#endif
             return rows ? lastDim : 0;
         }
         return lastDim;
     }
 
     // whether the planes of the widest star the general pass could meet on neighbour rows stay within the edge list: a
-    // link has at most as many vertices as the smaller degree of its edge's ends
+    // link has at most as many vertices as the smaller degree of its edge's ends; as that is often far too many, a star
+    // that could take 16 MiB is let through whatever the edges take, and the links of up to WIDE_EDGES edges past that are
+    // counted: two joined hubs can share no neighbour
     static bool fitsStars(int n, int lastDim, const H0Result &h0)
     {
         vector<int> degrees(n, 0);
@@ -9207,13 +7356,46 @@ private:
                         degrees[edge.u]++;
                         degrees[edge.v]++;
                     });
-        int widest = 0;
+        size_t limit = clamp(4 * sizeof(Entry) * (h0.candidates.size() + h0.merges.size()), size_t(16) << 20,
+                             ACTIVE_BITSET_BYTES);
+        auto isNarrow = [&](int link)
+        {
+            return getBitsetBytes(link + 2, lastDim) <= limit;
+        };
+        vector<Edge> wide;
         forEachEdge([&](const Edge &edge)
                     {
-                        widest = max(widest, min(degrees[edge.u], degrees[edge.v]));
+                        if (wide.size() <= WIDE_EDGES && !isNarrow(min(degrees[edge.u], degrees[edge.v])))
+                        {
+                            wide.push_back(edge);
+                        }
                     });
-        size_t edges = h0.candidates.size() + h0.merges.size();
-        return getBitsetBytes(widest + 2, lastDim) <= min(ACTIVE_BITSET_BYTES, 4 * sizeof(Entry) * edges);
+        if (wide.size() > WIDE_EDGES)
+        {
+            return false;
+        }
+        vector<char> sides;
+        for (const Edge &base : wide)
+        {
+            sides.assign(n, 0);
+            int link = 0;
+            auto mark = [&](int end, int other)
+            {
+                int side = end == base.u ? 1 : (end == base.v ? 2 : 0);
+                link += side && (sides[other] | side) == 3;
+                sides[other] = static_cast<char>(sides[other] | side);
+            };
+            forEachEdge([&](const Edge &edge)
+                        {
+                            mark(edge.u, edge.v);
+                            mark(edge.v, edge.u);
+                        });
+            if (!isNarrow(link))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     // the enclosing radius from a few rows on a cloud whose squares are all finite, or from every pair, which
@@ -9642,7 +7824,7 @@ private:
         // the tests send every pass through the general one
         if (true)
 #else
-        if (pass > 3 || (pass == 3 && rows))
+        if (pass > 1)
 #endif
         {
             auto runGeneral = [&](auto degree, auto sparse)
@@ -9655,12 +7837,10 @@ private:
             {
                 runGeneral(integral_constant<int, 3>(), true_type());
             }
-#if defined(HOMOLOGY_GENERAL_ALL)
             else if (rows && pass == 2)
             {
                 runGeneral(integral_constant<int, 2>(), true_type());
             }
-#endif
             else if (rows)
             {
                 runGeneral(integral_constant<int, 0>(), true_type());
@@ -9673,13 +7853,13 @@ private:
                 case 1:
                     runGeneral(integral_constant<int, 1>(), false_type());
                     break;
+#endif
                 case 2:
                     runGeneral(integral_constant<int, 2>(), false_type());
                     break;
                 case 3:
                     runGeneral(integral_constant<int, 3>(), false_type());
                     break;
-#endif
                 case 4:
                     runGeneral(integral_constant<int, 4>(), false_type());
                     break;
@@ -9700,7 +7880,7 @@ private:
                 }
             }
         }
-        else if (pass == 1)
+        else
         {
             ActiveH1 h1(n);
             size_t next = 0;
@@ -9716,18 +7896,6 @@ private:
                 h1.addBirth(value, edge.u, edge.v, intervals);
             }
             h1.finish(intervals);
-            record();
-        }
-        else if (pass == 2)
-        {
-            ActiveH2 h2(n, std::move(h0.candidates), h0.merges, rows);
-            h2.run(intervals);
-            record();
-        }
-        else
-        {
-            ActiveH3 h3(n, std::move(h0.candidates), h0.merges);
-            h3.run(intervals);
             record();
         }
         return intervals;
