@@ -13,6 +13,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -3449,6 +3450,11 @@ public:
         shift = 64;
     }
 
+    size_t getBytes() const
+    {
+        return keys.capacity() * sizeof(int64_t) + values.capacity() * sizeof(Value);
+    }
+
 private:
     vector<int64_t> keys;
     vector<Value> values;
@@ -3660,6 +3666,16 @@ public:
                         });
     }
 
+    size_t getBytes() const
+    {
+        size_t bytes = slot_of.getBytes() + pool.capacity() * sizeof(vector<int64_t>);
+        for (const vector<int64_t> &set : pool)
+        {
+            bytes += set.capacity() * sizeof(int64_t);
+        }
+        return bytes;
+    }
+
 private:
     PivotMap<size_t> slot_of;
     vector<vector<int64_t>> pool;
@@ -3776,6 +3792,21 @@ public:
                         });
     }
 
+    size_t size() const
+    {
+        return slot_of.size();
+    }
+
+    size_t getBytes() const
+    {
+        size_t bytes = slot_of.getBytes() + pool.capacity() * sizeof(List);
+        for (const List &list : pool)
+        {
+            bytes += list.items.capacity() * sizeof(int64_t);
+        }
+        return bytes;
+    }
+
 private:
     class List
     {
@@ -3827,6 +3858,224 @@ private:
     vector<size_t> free_slots;
 };
 
+// the live classes of h1 in the order of their births, each with a symmetric bit plane of the edges whose set
+// holds it (math.md M34 to M37); a plane lies in the part of the slab already taken or, before that has room, in
+// as many bytes as the sets have given back when the pass switches
+class ClassPlanes
+{
+public:
+    class Plane
+    {
+    public:
+        // (value, key) of the birth
+        pair<double, int64_t> record;
+        uint64_t *bits = nullptr;
+        // empty for a plane in the slab
+        vector<uint64_t> own;
+        // a bit for each row that may hold one
+        vector<uint64_t> rows;
+    };
+
+    explicit ClassPlanes(int n)
+    {
+        words = (n + 63) / 64;
+        plane_words = static_cast<size_t>(n) * words;
+        plane_edges = (plane_words + 1) / 2;
+    }
+
+    // the edges of the slab already taken; no plane may lie in them once the slab is filled again
+    void lend(pair<double, int64_t> *region, size_t room)
+    {
+        this->region = region;
+        this->room = room;
+    }
+
+    void addAllowance(size_t bytes)
+    {
+        allowance += bytes;
+    }
+
+    // whether that many planes fit, given the bytes about to be freed for them
+    bool fits(size_t count, size_t bytes) const
+    {
+        return count <= room / plane_edges + bytes / (plane_words * sizeof(uint64_t));
+    }
+
+    bool canAdd() const
+    {
+        return !spare.empty() || hasSlot() || plane_words * sizeof(uint64_t) <= allowance;
+    }
+
+    // a class whose plane is empty
+    void add(const pair<double, int64_t> &record)
+    {
+        if (spare.empty())
+        {
+            Plane plane;
+            if (hasSlot())
+            {
+                plane.bits = takeSlot();
+            }
+            else
+            {
+                plane.own.assign(plane_words, 0);
+                plane.bits = plane.own.data();
+                allowance -= plane_words * sizeof(uint64_t);
+            }
+            plane.rows.assign(words, 0);
+            spare.push_back(std::move(plane));
+        }
+        planes.push_back(std::move(spare.back()));
+        spare.pop_back();
+        planes.back().record = record;
+    }
+
+    // the class ends, and its plane is cleared for another
+    void erase(size_t p)
+    {
+        Plane plane = std::move(planes[p]);
+        planes.erase(planes.begin() + p);
+        forEachRow(plane, [&](size_t a)
+                   {
+                       fill_n(plane.bits + a * words, words, 0);
+                   });
+        fill(plane.rows.begin(), plane.rows.end(), 0);
+        spare.push_back(std::move(plane));
+    }
+
+    // every edge that holds class q changes its mind on class p
+    void toggle(size_t p, size_t q)
+    {
+        Plane &target = planes[p];
+        const Plane &other = planes[q];
+        forEachRow(other, [&](size_t a)
+                   {
+                       for (size_t k = a * words; k < (a + 1) * words; k++)
+                       {
+                           target.bits[k] ^= other.bits[k];
+                       }
+                   });
+        for (int k = 0; k < words; k++)
+        {
+            target.rows[k] |= other.rows[k];
+        }
+    }
+
+    void mark(size_t p, int a, int b)
+    {
+        Plane &plane = planes[p];
+        plane.bits[static_cast<size_t>(a) * words + (b >> 6)] |= uint64_t(1) << (b & 63);
+        plane.bits[static_cast<size_t>(b) * words + (a >> 6)] |= uint64_t(1) << (a & 63);
+        plane.rows[a >> 6] |= uint64_t(1) << (a & 63);
+        plane.rows[b >> 6] |= uint64_t(1) << (b & 63);
+    }
+
+    // false only if no edge at a holds the class
+    bool mayMeet(size_t p, int a) const
+    {
+        return planes[p].rows[a >> 6] >> (a & 63) & 1;
+    }
+
+    const uint64_t *getRow(size_t p, int a) const
+    {
+        return planes[p].bits + static_cast<size_t>(a) * words;
+    }
+
+    const pair<double, int64_t> &getRecord(size_t p) const
+    {
+        return planes[p].record;
+    }
+
+    size_t size() const
+    {
+        return planes.size();
+    }
+
+    // the planes of their own move into the slab where it has room, before the sets take their bytes again
+    void moveToSlab()
+    {
+        erase_if(spare, [](const Plane &plane)
+                 {
+                     return !plane.own.empty();
+                 });
+        for (Plane &plane : planes)
+        {
+            if (plane.own.empty() || (spare.empty() && !hasSlot()))
+            {
+                continue;
+            }
+            if (spare.empty())
+            {
+                plane.bits = takeSlot();
+            }
+            else
+            {
+                plane.bits = spare.back().bits;
+                spare.pop_back();
+            }
+            copy(plane.own.begin(), plane.own.end(), plane.bits);
+            vector<uint64_t>().swap(plane.own);
+        }
+    }
+
+    void clear()
+    {
+        planes.clear();
+        spare.clear();
+        slots = 0;
+        allowance = 0;
+    }
+
+    // the most edges of the slab the planes have written over since the last call
+    size_t takeUsed()
+    {
+        size_t edges = used;
+        used = 0;
+        return edges;
+    }
+
+private:
+    int words;
+    size_t plane_words;
+    // the edges whose place a plane takes: it starts where an edge does
+    size_t plane_edges;
+    static_assert(sizeof(pair<double, int64_t>) == 2 * sizeof(uint64_t) &&
+                  alignof(pair<double, int64_t>) >= alignof(uint64_t) &&
+                  is_trivially_destructible_v<pair<double, int64_t>>);
+    // the spare planes are all zero
+    vector<Plane> planes, spare;
+    pair<double, int64_t> *region = nullptr;
+    size_t room = 0;
+    size_t slots = 0;
+    size_t used = 0;
+    // the bytes the sets gave back, less those of the planes of their own
+    size_t allowance = 0;
+
+    bool hasSlot() const
+    {
+        return (slots + 1) * plane_edges <= room;
+    }
+
+    uint64_t *takeSlot()
+    {
+        uint64_t *bits = new (region + slots * plane_edges) uint64_t[plane_words]();
+        slots++;
+        used = max(used, slots * plane_edges);
+        return bits;
+    }
+
+    template <class Visit>
+    void forEachRow(const Plane &plane, Visit visit) const
+    {
+        for (int k = 0; k < words; k++)
+        {
+            for (uint64_t left = plane.rows[k]; left; left &= left - 1)
+            {
+                visit(static_cast<size_t>(k * 64 + countr_zero(left)));
+            }
+        }
+    }
+};
 
 // idea from: Kapulkin and Kershaw, RedZeD (2026), sections 2 and 3, active enumeration
 // h1 by homology in filtration order: a triangle is formed only if one of its edges is still an active
@@ -3854,11 +4103,29 @@ public:
     // the candidates the whole check may read a pair on average, past one search's worth: cubes read 2.2, while
     // copies of a point read up to the cap on every pair and save nothing; past it the check gives up
     static constexpr size_t WITNESS_WORK = 4;
+    // the pass moves to class planes when the triangles with another active edge are this many an edge over a block
+    // of edges, and cost more in all than the planes take to write, at PLANE_WORK words each: the noisy circle has
+    // 50 an edge, wide clouds next to none; asked once a block, as a test on every edge made those 1 to 4% slower
+    static constexpr size_t PLANE_SEEDS = 1;
+    static constexpr size_t PLANE_WORK = 16;
+#if defined(HOMOLOGY_FORCE_PLANES)
+    static constexpr size_t PLANE_BLOCK = 1;
+#else
+    static constexpr size_t PLANE_BLOCK = 4096;
+#endif
+    // at most 64, the bits of a word
+#if defined(HOMOLOGY_MAX_PLANES)
+    static constexpr size_t MAX_PLANES = HOMOLOGY_MAX_PLANES;
+#else
+    static constexpr size_t MAX_PLANES = 16;
+#endif
+    static_assert(MAX_PLANES <= 64);
 
     // lists says the earlier edges are kept as neighbour lists rather than a plane of n^2 bits; under a memory
     // budget the slabs are sized for the lists, which then stay: a hub costs time rather than memory
     // points, for a cloud whose vertices are all born at 0, lets the lists test an edge by its length instead
     explicit ActiveH1(int n, bool lists = false, bool movable = true, const PointDistances *points = nullptr)
+        : planes(n)
     {
         this->n = n;
         this->lists = lists;
@@ -3891,12 +4158,22 @@ public:
 
     void addBirth(double value, int u, int v, vector<Interval> &intervals)
     {
+        current_record = {value, Edge::getKey(u, v)};
+        if (planar)
+        {
+            if (enumeratePlanes(u, v, value, intervals))
+            {
+                connect(u, v);
+                return;
+            }
+            // a birth with no plane left
+            toSets();
+        }
         if (next_rank == numeric_limits<int>::max())
         {
             throw length_error("too many edges");
         }
         int x = next_rank++;
-        current_record = {value, Edge::getKey(u, v)};
         enumerate(x, u, v, value, intervals);
         connect(u, v);
     }
@@ -3995,11 +4272,44 @@ public:
     // a set is stored only while it is not empty, and its record with it
     bool isEmpty() const
     {
-        return records.size() == 0;
+        return records.size() == 0 && planes.size() == 0;
+    }
+
+    bool isPlanar() const
+    {
+        return planar;
+    }
+
+    // the edges of the slab already taken, whose place the class planes may use until giveBack, and how many are left
+    // before it; called every PLANE_BLOCK edges, and moves to the planes if they are worth it
+    void lend(pair<double, int64_t> *region, size_t room, size_t left)
+    {
+        planes.lend(region, room);
+        if (!planar && !lists && isWorthPlanes(left))
+        {
+            toPlanes();
+        }
+    }
+
+    // leaves the slab before it is filled again; how many of its edges the planes wrote over
+    size_t giveBack()
+    {
+        if (planar)
+        {
+            toSets();
+        }
+        planes.lend(nullptr, 0);
+        return planes.takeUsed();
     }
 
     void finish(vector<Interval> &intervals)
     {
+        for (size_t p = 0; p < planes.size(); p++)
+        {
+            auto [value, key] = planes.getRecord(p);
+            Edge edge = Edge::fromKey(key, value);
+            intervals.emplace_back(1, value, numeric_limits<double>::infinity(), -1, -1, edge.index, -1);
+        }
         // what is still referenced by some set is alive
         inverse.forEachKey([&](int64_t y)
                            {
@@ -4047,6 +4357,13 @@ private:
     vector<int64_t> bar, buffer, touched;
     // the edge being enumerated, which is not registered yet
     int64_t current = -1;
+    // while planar, the classes and the edges that hold them are in the planes, and R, records, inverse and
+    // by_vertex are empty
+    ClassPlanes planes;
+    bool planar = false;
+    // the triangles with another active edge that the sets have met, and how many at the last block of edges
+    size_t seeded = 0, seeded_before = 0;
+    vector<uint64_t> common;
 
     bool isBefore(int a, int b) const
     {
@@ -4125,6 +4442,7 @@ private:
                     {
                         seen[w] = 1;
                         seen_vertices.push_back(w);
+                        seeded++;
                     }
                     seeds[w].push_back(rank);
                 }
@@ -4189,6 +4507,254 @@ private:
             by_vertex[u].emplace_back(x, v);
             by_vertex[v].emplace_back(x, u);
         }
+    }
+
+    // the bytes the planes may take at once: the conversion reads only R and the records
+    size_t getListsBytes() const
+    {
+        size_t bytes = inverse.getBytes();
+        for (const auto &list : by_vertex)
+        {
+            bytes += list.capacity() * sizeof(pair<int, int>);
+        }
+        return bytes;
+    }
+
+    // left is how many edges are to come before the planes must go back to sets
+    bool isWorthPlanes([[maybe_unused]] size_t left)
+    {
+#if !defined(HOMOLOGY_FORCE_PLANES)
+        size_t added = seeded - seeded_before;
+        if (added < PLANE_SEEDS * PLANE_BLOCK)
+        {
+            seeded = seeded_before = 0;
+            return false;
+        }
+        // the sets have to cost more than writing the planes does, so far and, at this rate, to the end of the slab
+        seeded_before = seeded;
+        size_t cost = (inverse.size() + 1) * n * words;
+        if (PLANE_WORK * seeded <= cost || PLANE_WORK * (added / PLANE_BLOCK) * left <= cost)
+        {
+            return false;
+        }
+#endif
+        return inverse.size() <= MAX_PLANES && planes.fits(inverse.size(), getListsBytes());
+    }
+
+    void toPlanes()
+    {
+        vector<int64_t> live;
+        inverse.forEachKey([&](int64_t y)
+                           {
+                               live.push_back(y);
+                           });
+        sort(live.begin(), live.end());
+        planes.addAllowance(getListsBytes());
+        inverse = InverseSets();
+        for (auto &list : by_vertex)
+        {
+            vector<pair<int, int>>().swap(list);
+        }
+        for (int64_t y : live)
+        {
+            planes.add(*records.find(y));
+        }
+        R.forEachKey([&](int64_t z)
+                     {
+                         auto [value, key] = *records.find(z);
+                         Edge edge = Edge::fromKey(key, value);
+                         for (int64_t y : R.at(z))
+                         {
+                             planes.mark(lower_bound(live.begin(), live.end(), y) - live.begin(), edge.u, edge.v);
+                         }
+                     });
+        planes.addAllowance(R.getBytes() + records.getBytes());
+        R = KeySets();
+        records = PivotMap<pair<double, int64_t>>();
+        planar = true;
+        cout << "Moved to class planes, " << live.size() << " classes alive" << endl;
+    }
+
+    // the sets again, with new ranks from 0: no old one is left, the classes keep their order and come before every
+    // other edge, so a set still holds no rank above its owner's
+    void toSets()
+    {
+        planes.moveToSlab();
+        size_t live = planes.size();
+        cout << "Back to sets, " << live << " classes alive" << endl;
+        next_rank = static_cast<int>(live);
+        for (int a = 0; live > 0 && a < n; a++)
+        {
+            bool met = false;
+            for (size_t p = 0; p < live; p++)
+            {
+                met = met || planes.mayMeet(p, a);
+            }
+            for (int k = a >> 6; met && k < words; k++)
+            {
+                uint64_t held = 0;
+                for (size_t p = 0; p < live; p++)
+                {
+                    held |= planes.getRow(p, a)[k];
+                }
+                if (k == a >> 6)
+                {
+                    // the edges to later vertices
+                    held &= ~((uint64_t(2) << (a & 63)) - 1);
+                }
+                for (; held; held &= held - 1)
+                {
+                    int b = k * 64 + countr_zero(held);
+                    int64_t key = Edge::getKey(a, b);
+                    vector<int64_t> set;
+                    // only the value of a class's own edge is ever read
+                    double value = 0.0;
+                    int z = -1;
+                    for (size_t p = 0; p < live; p++)
+                    {
+                        if (planes.getRecord(p).second == key)
+                        {
+                            z = static_cast<int>(p);
+                            value = planes.getRecord(p).first;
+                        }
+                        if (planes.getRow(p, a)[k] >> (b & 63) & 1)
+                        {
+                            set.push_back(static_cast<int64_t>(p));
+                        }
+                    }
+                    if (z == -1)
+                    {
+                        z = next_rank++;
+                    }
+                    R.assign(z, set);
+                    for (int64_t y : set)
+                    {
+                        inverse.add(y, z, R);
+                    }
+                    records.emplace(z, {value, key});
+                    by_vertex[a].emplace_back(z, b);
+                    by_vertex[b].emplace_back(z, a);
+                }
+            }
+        }
+        planes.clear();
+        planar = false;
+        seeded = seeded_before = 0;
+    }
+
+    // the edge on the planes (math.md M60): every triangle on it must sum to the same classes, so one that differs
+    // from the first ends the youngest class in the difference; false if it starts a class and no plane is left
+    bool enumeratePlanes(int u, int v, double value, vector<Interval> &intervals)
+    {
+        const uint64_t *rowU = &before[static_cast<size_t>(u) * words];
+        const uint64_t *rowV = &before[static_cast<size_t>(v) * words];
+        // a class with no edge at u or v is in none of the sums
+        array<size_t, 64> used;
+        size_t count = 0;
+        for (size_t p = 0; p < planes.size(); p++)
+        {
+            if (planes.mayMeet(p, u) || planes.mayMeet(p, v))
+            {
+                used[count++] = p;
+            }
+        }
+        if (count == 0)
+        {
+            for (int k = 0; k < words; k++)
+            {
+                if (rowU[k] & rowV[k])
+                {
+                    return true;
+                }
+            }
+        }
+        common.resize(words);
+        uint64_t *shared = common.data();
+        uint64_t any = 0;
+        for (int k = 0; k < words; k++)
+        {
+            shared[k] = rowU[k] & rowV[k];
+            any |= shared[k];
+        }
+        if (!any)
+        {
+            if (planes.size() == MAX_PLANES || !planes.canAdd())
+            {
+                return false;
+            }
+            planes.add(current_record);
+            planes.mark(planes.size() - 1, u, v);
+            return true;
+        }
+        // bit q for class used[q]
+        auto getSum = [&](int w)
+        {
+            uint64_t sum = 0;
+            for (size_t q = 0; q < count; q++)
+            {
+                uint64_t sides = planes.getRow(used[q], u)[w >> 6] ^ planes.getRow(used[q], v)[w >> 6];
+                sum |= (sides >> (w & 63) & 1) << q;
+            }
+            return sum;
+        };
+        int first = 0;
+        while (!shared[first])
+        {
+            first++;
+        }
+        uint64_t held = getSum(first * 64 + countr_zero(shared[first]));
+        // all the triangles agree on a class passed here, so no later difference holds it
+        for (size_t q = 0; q < count;)
+        {
+            const uint64_t *sideU = planes.getRow(used[q], u);
+            const uint64_t *sideV = planes.getRow(used[q], v);
+            uint64_t flip = held >> q & 1 ? ~uint64_t(0) : 0;
+            uint64_t odd = 0;
+            for (int k = 0; k < words; k++)
+            {
+                odd |= shared[k] & (sideU[k] ^ sideV[k] ^ flip);
+            }
+            if (!odd)
+            {
+                q++;
+                continue;
+            }
+            int k = 0;
+            while (!(shared[k] & (sideU[k] ^ sideV[k] ^ flip)))
+            {
+                k++;
+            }
+            int w = k * 64 + countr_zero(shared[k] & (sideU[k] ^ sideV[k] ^ flip));
+            uint64_t sum = held ^ getSum(w);
+            size_t j = 63 - countl_zero(sum);
+            for (uint64_t rest = sum ^ uint64_t(1) << j; rest; rest &= rest - 1)
+            {
+                planes.toggle(used[countr_zero(rest)], used[j]);
+            }
+            if (held >> j & 1)
+            {
+                held ^= sum;
+            }
+            auto [birth, key] = planes.getRecord(used[j]);
+            if (birth != value)
+            {
+                intervals.emplace_back(1, birth, value, -1, -1, Edge::fromKey(key, birth).index, getTriangle(u, v, w));
+            }
+            // class j leaves, and the ones after it move down
+            planes.erase(used[j]);
+            uint64_t below = (uint64_t(1) << j) - 1;
+            held = (held & below) | (held >> 1 & ~below);
+            count--;
+            for (size_t p = j; p < count; p++)
+            {
+                used[p] = used[p + 1] - 1;
+            }
+        }
+        for (; held; held &= held - 1)
+        {
+            planes.mark(used[countr_zero(held)], u, v);
+        }
+        return true;
     }
 
     // any vertex joined to both ends by earlier edges closes a triangle with x as youngest edge
@@ -7603,31 +8169,41 @@ private:
             {
                 auto started = Clock::now();
                 slabs++;
-                for (auto [value, key] : slab)
+                for (size_t start = 0; start < slab.size() && !stopped; start += ActiveH1::PLANE_BLOCK)
                 {
-                    if (value <= skipped)
+                    pass.lend(slab.data(), start, slab.size() - start);
+                    for (auto [value, key] : span(slab).subspan(start, min(ActiveH1::PLANE_BLOCK, slab.size() - start)))
                     {
-                        continue;
+                        if (value <= skipped)
+                        {
+                            continue;
+                        }
+                        // every later edge is at least as long, so certified too
+                        if (value > cutoff && pass.isEmpty())
+                        {
+                            stopped = true;
+                            break;
+                        }
+                        taken++;
+                        Edge edge = Edge::fromKey(key, value);
+                        int birth = dsu.unite(edge.u, edge.v);
+                        if (birth == -1)
+                        {
+                            pass.addBirth(value, edge.u, edge.v, intervals);
+                            continue;
+                        }
+                        killed[birth] = true;
+                        double time = births.empty() ? 0.0 : births[birth];
+                        h0.emplace_back(0, time, value, birth, -1, birth, edge.index);
+                        pass.addTree(edge.u, edge.v);
                     }
-                    // every later edge is at least as long, so certified too
-                    if (value > cutoff && pass.isEmpty())
-                    {
-                        stopped = true;
-                        break;
-                    }
-                    taken++;
-                    Edge edge = Edge::fromKey(key, value);
-                    int birth = dsu.unite(edge.u, edge.v);
-                    if (birth == -1)
-                    {
-                        pass.addBirth(value, edge.u, edge.v, intervals);
-                        continue;
-                    }
-                    killed[birth] = true;
-                    double time = births.empty() ? 0.0 : births[birth];
-                    h0.emplace_back(0, time, value, birth, -1, birth, edge.index);
-                    pass.addTree(edge.u, edge.v);
                 }
+                if (pass.isPlanar())
+                {
+                    pass.lend(slab.data(), stopped ? 0 : slab.size(), 0);
+                }
+                // the edges it wrote over live again before the next fill
+                uninitialized_value_construct_n(slab.data(), pass.giveBack());
                 consuming += Milliseconds(Clock::now() - started).count();
                 return !stopped;
             };
@@ -7884,8 +8460,14 @@ private:
         {
             ActiveH1 h1(n);
             size_t next = 0;
+            size_t taken = 0;
             for (auto [value, index] : h0.candidates)
             {
+                if (taken++ % ActiveH1::PLANE_BLOCK == 0)
+                {
+                    // no slab: the planes have only what the sets give back, and stay to the end
+                    h1.lend(nullptr, 0, numeric_limits<int>::max());
+                }
                 while (next < h0.merges.size() &&
                        pair(h0.merges[next].edge.value, h0.merges[next].edge.index) < pair(value, index))
                 {
