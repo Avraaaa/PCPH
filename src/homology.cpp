@@ -695,6 +695,12 @@ public:
         }
     }
 
+    // a cloud's distances are computed in double
+    static const float *getFloats(int)
+    {
+        return nullptr;
+    }
+
     // keys order the pairs as the distances do, and are cheaper: here the squared distances, whose square
     // root, correctly rounded, never decreases
     const double *getKeyRow(int i, vector<double> &row) const
@@ -1498,21 +1504,25 @@ public:
             throw length_error("distance matrix too large");
         }
 
-        DistanceMatrix distanceMatrix(static_cast<int>(n));
-        vector<float> chunk(1 << 16);
+        // kept as float32: every float is a double exactly, so widening on reading gives the same bits
+        // (math.md M63)
+        DistanceMatrix distanceMatrix(0);
+        distanceMatrix.number_of_vertices = static_cast<int>(n);
+        distanceMatrix.floats.resize(m);
         for (int64_t done = 0; done < m;)
         {
-            int64_t count = min(static_cast<int64_t>(chunk.size()), m - done);
+            // checked while still in cache
+            int64_t count = min<int64_t>(1 << 16, m - done);
             streamsize wanted = static_cast<streamsize>(count * sizeof(float));
-            file.read(reinterpret_cast<char *>(chunk.data()), wanted);
+            float *chunk = distanceMatrix.floats.data() + done;
+            file.read(reinterpret_cast<char *>(chunk), wanted);
             if (file.gcount() != wanted)
             {
                 throw runtime_error("file could not be read");
             }
             for (int64_t k = 0; k < count; k++)
             {
-                // every float is a double exactly, so the text of these values reads to the same bits
-                double value = chunk[k];
+                float value = chunk[k];
                 if (!isfinite(value))
                 {
                     throw invalid_argument("invalid number");
@@ -1521,7 +1531,6 @@ public:
                 {
                     throw invalid_argument("invalid distance");
                 }
-                distanceMatrix.distances[done + k] = value;
             }
             done += count;
         }
@@ -1551,7 +1560,8 @@ public:
             return;
         }
 
-        vector<double> transformed(distances.size());
+        // a weighted length need not be a float32
+        vector<double> transformed(rowStart(n));
         for (int i = 0; i < n; i++)
         {
             for (int j = 0; j < i; j++)
@@ -1567,6 +1577,7 @@ public:
         births.resize(n);
         transform(weights.begin(), weights.end(), births.begin(), bind_front(multiplies<double>{}, 2.0));
         distances.swap(transformed);
+        vector<float>().swap(floats);
     }
 
     int size() const
@@ -1577,10 +1588,18 @@ public:
     // what the input holds while the edges stream
     size_t getBytes() const
     {
-        return (distances.capacity() + births.capacity()) * sizeof(double);
+        return (distances.capacity() + births.capacity()) * sizeof(double) + floats.capacity() * sizeof(float);
     }
 
     double get(int i, int j) const
+    {
+        return floats.empty() ? getAs<double>(i, j) : getAs<float>(i, j);
+    }
+
+    // for the many single look-ups of a caller that has asked once what the lengths are: asking at each made dense
+    // cohomology 5 to 8% slower
+    template <class Length>
+    double getAs(int i, int j) const
     {
         if (i == j)
         {
@@ -1590,7 +1609,14 @@ public:
         {
             swap(i, j);
         }
-        return distances[rowStart(i) + j];
+        if constexpr (is_same_v<Length, float>)
+        {
+            return floats[rowStart(i) + j];
+        }
+        else
+        {
+            return distances[rowStart(i) + j];
+        }
     }
 
     // fill the lower triangle, where i > j
@@ -1599,9 +1625,16 @@ public:
         distances[rowStart(i) + j] = distance;
     }
 
-    // the distances from i to every j < i, which the packed layout already stores in a row
+    // the distances from i to every j < i, which the packed layout already stores in a row; here if they are float32,
+    // else from getRow: a copy widened first made the scans of 5,000 points and more 2 to 8% slower
+    const float *getFloats(int i) const
+    {
+        return floats.empty() ? nullptr : floats.data() + rowStart(i);
+    }
+
     const double *getRow(int i, vector<double> &) const
     {
+        assert(floats.empty());
         return distances.data() + rowStart(i);
     }
 
@@ -1620,7 +1653,9 @@ private:
     friend class Coboundary;
 
     int number_of_vertices;
+    // one of the two holds the lengths
     vector<double> distances;
+    vector<float> floats;
     vector<double> births;
 
     static size_t rowStart(int i)
@@ -1666,17 +1701,27 @@ public:
         for (int i = 0; i < n; i++)
         {
             maxDistance[i] = distanceMatrix.get(i, i);
-            const double *row = distanceMatrix.getRow(i, buffer);
-            for (int j = 0; j < i; j++)
+            auto scan = [&](const auto *row)
             {
-                double distance = row[j];
-                if (!isfinite(distance) || distance < 0)
+                for (int j = 0; j < i; j++)
                 {
-                    throw invalid_argument("invalid distance");
-                }
+                    double distance = row[j];
+                    if (!isfinite(distance) || distance < 0)
+                    {
+                        throw invalid_argument("invalid distance");
+                    }
 
-                maxDistance[i] = max(maxDistance[i], distance);
-                maxDistance[j] = max(maxDistance[j], distance);
+                    maxDistance[i] = max(maxDistance[i], distance);
+                    maxDistance[j] = max(maxDistance[j], distance);
+                }
+            };
+            if (const float *floats = distanceMatrix.getFloats(i))
+            {
+                scan(floats);
+            }
+            else
+            {
+                scan(distanceMatrix.getRow(i, buffer));
             }
         }
 
@@ -2236,18 +2281,28 @@ public:
                             {
                                 for (int i = 0; i < n; i++)
                                 {
-                                    const double *row = distanceMatrix.getRow(i, buffer);
-                                    for (int j = 0; j < i; j++)
+                                    auto scan = [&](const auto *row)
                                     {
-                                        double distance = row[j];
-                                        if (!isfinite(distance) || distance < 0)
+                                        for (int j = 0; j < i; j++)
                                         {
-                                            throw invalid_argument("invalid distance");
+                                            double distance = row[j];
+                                            if (!isfinite(distance) || distance < 0)
+                                            {
+                                                throw invalid_argument("invalid distance");
+                                            }
+                                            if (distance <= threshold)
+                                            {
+                                                visit(distance);
+                                            }
                                         }
-                                        if (distance <= threshold)
-                                        {
-                                            visit(distance);
-                                        }
+                                    };
+                                    if (const float *floats = distanceMatrix.getFloats(i))
+                                    {
+                                        scan(floats);
+                                    }
+                                    else
+                                    {
+                                        scan(distanceMatrix.getRow(i, buffer));
                                     }
                                 }
                             });
@@ -2597,12 +2652,36 @@ private:
         {
             return;
         }
+        if constexpr (is_same_v<Distances, DistanceMatrix>)
+        {
+            if (distanceMatrix.getFloats(0))
+            {
+                scanPairs<float>(distanceMatrix, lowest, highest, buffer, visit);
+                return;
+            }
+        }
+        scanPairs<double>(distanceMatrix, lowest, highest, buffer, visit);
+    }
+
+    // Length is what the rows hold; a plain loop, as a lambda for both made point clouds up to 5% slower
+    template <class Length, class Distances, class Visit>
+    static void scanPairs(const Distances &distanceMatrix, double lowest, double highest, vector<double> &buffer,
+                          Visit visit)
+    {
         auto [keyLowest, keyHighest] = getKeyRange<Distances>(lowest, highest);
         int n = distanceMatrix.size();
         vector<int> hits(n);
         for (int i = 0; i < n; i++)
         {
-            const double *row = distanceMatrix.getKeyRow(i, buffer);
+            const Length *row;
+            if constexpr (is_same_v<Length, float>)
+            {
+                row = distanceMatrix.getFloats(i);
+            }
+            else
+            {
+                row = distanceMatrix.getKeyRow(i, buffer);
+            }
             // a range splits the pairs of a row at random, so a branch on it mispredicts; the positions are
             // collected without one, in the same order, and only the pairs inside are visited
             int count = 0;
@@ -3052,6 +3131,8 @@ private:
     }
 };
 
+// Length is what the matrix holds, double or float
+template <class Length>
 class DenseRips
 {
 public:
@@ -3067,7 +3148,7 @@ public:
 
     double getEdge(int u, int v) const
     {
-        return distances.get(u, v);
+        return distances.getAs<Length>(u, v);
     }
 
     template <class Visit>
@@ -7504,7 +7585,12 @@ public:
             SparseGraph source(n, h0);
             return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
         }
-        DenseRips source(distanceMatrix, threshold);
+        if (distanceMatrix.getFloats(0))
+        {
+            DenseRips<float> source(distanceMatrix, threshold);
+            return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
+        }
+        DenseRips<double> source(distanceMatrix, threshold);
         return reduce(source, std::move(h0), options, start, filtrationTime, cycles);
     }
 
@@ -7713,7 +7799,7 @@ public:
         }
         // the matrix rows come from the same getRow as the edges, so the two agree to the bit
         auto distanceMatrix = DistanceMatrix::fromSquares(distances);
-        DenseRips source(distanceMatrix, threshold);
+        DenseRips<double> source(distanceMatrix, threshold);
         return checkEnd(reduce(source, std::move(h0), options, start, filtrationTime, cycles), ended);
     }
 
