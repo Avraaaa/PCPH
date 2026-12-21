@@ -8,12 +8,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -147,6 +149,33 @@ public:
         Edge edge(u, v, value);
         edge.index = getIndex(u, v);
         return edge;
+    }
+
+    // a sorted slab holds an edge as (length, key) or, up to PACKED_VERTICES vertices and with float32 lengths, as
+    // one word: the bits of the length, then v, then u, which orders the edges the same way (math.md M64)
+    // idea from: Nanda, Perseus 6.1, a float32 length and an index in one word
+    static constexpr int PACKED_VERTICES = 1 << 16;
+
+    static void pack(double value, int u, int v, pair<double, int64_t> &record)
+    {
+        record = {value, getKey(u, v)};
+    }
+
+    static void pack(double value, int u, int v, uint64_t &record)
+    {
+        // adding 0.0 turns -0.0 into 0.0, which equals it but has the largest bits
+        record = static_cast<uint64_t>(bit_cast<uint32_t>(static_cast<float>(value + 0.0))) << 32 |
+                 static_cast<uint64_t>(v) << 16 | static_cast<uint64_t>(u);
+    }
+
+    static const pair<double, int64_t> &unpack(const pair<double, int64_t> &record)
+    {
+        return record;
+    }
+
+    static pair<double, int64_t> unpack(uint64_t record)
+    {
+        return {bit_cast<float>(static_cast<uint32_t>(record >> 32)), getKey(record & 0xffff, record >> 16 & 0xffff)};
     }
 
     // inverts getIndex: v is the largest vertex with C(v, 2) <= index
@@ -2028,6 +2057,90 @@ public:
     }
 };
 
+// the storage of a slab of edges, in bytes: the class planes may begin their lifetime over the edges already
+// taken while the edges after them are still read (laid over the elements of a vector, a plane ends the
+// lifetime of the array they belong to)
+template <class Record>
+class SlabStore
+{
+public:
+    static_assert(is_trivially_copy_constructible_v<Record> && is_trivially_destructible_v<Record> &&
+                  alignof(Record) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
+
+    void reserve(size_t count)
+    {
+        bytes.reset(new byte[count * sizeof(Record)]);
+        capacity = count;
+    }
+
+    // count edges from the start, holding what the bytes hold until they are written; bytes never used are set
+    // to zero first, as a vector would: that touches new pages in order, where the fill would touch them in
+    // scattered order, 1 to 6% slower
+    void resize(size_t count)
+    {
+        assert(count <= capacity);
+        if (count > touched)
+        {
+            fill_n(bytes.get() + touched * sizeof(Record), (count - touched) * sizeof(Record), byte{0});
+            touched = count;
+        }
+        length = count;
+        records = renew(0).data();
+    }
+
+    // the edges from start to the end made again, with the values their bytes hold, so that what lies before
+    // start may hold other objects: memmove creates objects of an implicit-lifetime type in its destination
+    // (C++20 [intro.object], [cstring.syn]), and a move of bytes onto themselves compiles to nothing
+    span<Record> renew(size_t start)
+    {
+        if (start == length)
+        {
+            return {};
+        }
+        byte *from = bytes.get() + start * sizeof(Record);
+        memmove(from, from, (length - start) * sizeof(Record));
+        return span(launder(reinterpret_cast<Record *>(from)), length - start);
+    }
+
+    byte *getBytes() const
+    {
+        return bytes.get();
+    }
+
+    // until renew is called with a start past zero
+    Record *data() const
+    {
+        return records;
+    }
+
+    Record *begin() const
+    {
+        return records;
+    }
+
+    Record *end() const
+    {
+        return records + length;
+    }
+
+    size_t size() const
+    {
+        return length;
+    }
+
+    Record &operator[](size_t i) const
+    {
+        return records[i];
+    }
+
+private:
+    unique_ptr<byte[]> bytes;
+    Record *records = nullptr;
+    size_t capacity = 0;
+    size_t length = 0;
+    size_t touched = 0;
+};
+
 // the pairs (value, key) with low <= (value, key) < high in lexicographic order, which is the filtration's;
 // they lie in the coarse buckets [first, last), whole ones unless the slab is part of a single bucket
 class EdgeSlab
@@ -2258,7 +2371,10 @@ public:
     static H0Result getH0(const Distances &distanceMatrix, double threshold, const EdgeHistogram &histogram)
     {
         vector<pair<double, int64_t>> edges;
-        fillEdges(distanceMatrix, threshold, histogram, histogram.count, [&](vector<pair<double, int64_t>> &slab)
+        // in a vector, as the slab is kept
+        fillEdges<pair<double, int64_t>, vector<pair<double, int64_t>>>(distanceMatrix, threshold, histogram,
+                                                                          histogram.count,
+                                                                          [&](vector<pair<double, int64_t>> &slab)
                   {
                       // a limit of the whole count makes exactly one slab
                       assert(edges.empty());
@@ -2383,7 +2499,7 @@ public:
     // the edges in filtration order, handed to consume one slab at a time until it returns false; each slab is
     // regenerated by one pass over the pairs, so a slab limit below the edge count trades passes for memory, and
     // no slab holds more than the limit
-    template <class Distances, class Consume>
+    template <class Record = pair<double, int64_t>, class Slab = SlabStore<Record>, class Distances, class Consume>
     static void fillEdges(const Distances &distanceMatrix, double threshold, const EdgeHistogram &histogram,
                           size_t slabLimit, Consume consume, PointGrid *grid = nullptr)
     {
@@ -2413,7 +2529,7 @@ public:
             largest = max(largest, plan.size);
         }
         // reserved once at the largest slab: growing would hold two buffers at once
-        vector<pair<double, int64_t>> slab;
+        Slab slab;
         slab.reserve(largest);
         vector<size_t> cursor(COARSE_BUCKETS);
         vector<size_t> ends(COARSE_BUCKETS);
@@ -2439,7 +2555,7 @@ public:
                 }
                 size_t bucket = getBucket(distance, histogram.scale);
                 assert(cursor[bucket] < ends[bucket]);
-                slab[cursor[bucket]++] = {distance, key};
+                Edge::pack(distance, j, i, slab[cursor[bucket]++]);
             };
             forEachPair(distanceMatrix, grid, histogram.getFrom(plan.low_value), getHighest(plan, threshold), buffer,
                         add);
@@ -2452,7 +2568,7 @@ public:
             // sort's buffers go before consume runs
             {
                 vector<size_t> counts;
-                vector<pair<double, int64_t>> spare;
+                vector<Record> spare;
                 for (size_t b = plan.first; b < plan.last; b++)
                 {
                     sortBucket(slab.data() + (b == plan.first ? 0 : cursor[b - 1]), slab.data() + cursor[b], counts,
@@ -2997,13 +3113,56 @@ public:
             sort(first, last);
             return;
         }
-        auto getPart = [&](double value)
+        // by value here and below: through references every edge would load the range again
+        auto getPart = [=](double value)
         {
             return min(parts - 1, static_cast<size_t>((value - lowest) * scale));
         };
 
-        // a stable counting sort into the spare buffer: the writes are independent, unlike in-place swaps;
-        // a buffer that must grow is freed first, as growing would hold the old and the new at once
+        sortByParts(first, last, parts, [=](const pair<double, int64_t> &item)
+                    {
+                        return getPart(item.first);
+                    }, byPair, counts, spare);
+    }
+
+    // the same for packed edges, whose words order as the edges do: the parts are ranges of words
+    static void sortBucket(uint64_t *first, uint64_t *last, vector<size_t> &counts, vector<uint64_t> &spare)
+    {
+        size_t size = last - first;
+        if (size <= 32)
+        {
+            insertionSort(first, last, less<uint64_t>());
+            return;
+        }
+        auto [low, high] = minmax_element(first, last);
+        uint64_t lowest = *low;
+        uint64_t range = *high - lowest;
+        // equal lengths: a scan by key leaves them in order, so check before sorting
+        if (lowest >> 32 == *high >> 32 && is_sorted(first, last))
+        {
+            return;
+        }
+        if (size > SORT_SPARE_EDGES)
+        {
+            sort(first, last);
+            return;
+        }
+        // a power of two of words a part, and at most size / 8 parts
+        int shift = max(0, static_cast<int>(bit_width(range)) - static_cast<int>(bit_width(size / 16)));
+        sortByParts(first, last, static_cast<size_t>(range >> shift) + 1, [=](uint64_t item)
+                    {
+                        return static_cast<size_t>((item - lowest) >> shift);
+                    }, less<uint64_t>(), counts, spare);
+    }
+
+private:
+    // a stable counting sort into the spare buffer, then each part on its own: the writes are independent, unlike
+    // in-place swaps; a buffer that must grow is freed first, as growing would hold the old and the new at once
+    template <class Record, class GetPart, class Less>
+    static void sortByParts(Record *first, Record *last, size_t parts, GetPart getPart, Less before,
+                            vector<size_t> &counts, vector<Record> &spare)
+    {
+        size_t size = last - first;
         if (counts.capacity() < parts + 1)
         {
             counts = vector<size_t>();
@@ -3011,7 +3170,7 @@ public:
         counts.assign(parts + 1, 0);
         for (auto *item = first; item != last; ++item)
         {
-            counts[getPart(item->first) + 1]++;
+            counts[getPart(*item) + 1]++;
         }
         for (size_t p = 1; p <= parts; p++)
         {
@@ -3019,12 +3178,12 @@ public:
         }
         if (spare.capacity() < size)
         {
-            spare = vector<pair<double, int64_t>>();
+            spare = vector<Record>();
         }
         spare.resize(size);
         for (auto *item = first; item != last; ++item)
         {
-            spare[counts[getPart(item->first)]++] = *item;
+            spare[counts[getPart(*item)]++] = *item;
         }
         // counts[p] is now the end of part p
         size_t begin = 0;
@@ -3033,20 +3192,19 @@ public:
             size_t end = counts[p];
             if (end - begin > 32)
             {
-                sort(spare.data() + begin, spare.data() + end);
+                sort(spare.data() + begin, spare.data() + end, before);
             }
             else
             {
-                insertionSort(spare.data() + begin, spare.data() + end, byPair);
+                insertionSort(spare.data() + begin, spare.data() + end, before);
             }
             begin = end;
         }
         copy(spare.begin(), spare.begin() + size, first);
     }
 
-private:
-    template <class Less>
-    static void insertionSort(pair<double, int64_t> *first, pair<double, int64_t> *last, Less before)
+    template <class Record, class Less>
+    static void insertionSort(Record *first, Record *last, Less before)
     {
         if (last - first < 2)
         {
@@ -3940,8 +4098,9 @@ private:
 };
 
 // the live classes of h1 in the order of their births, each with a symmetric bit plane of the edges whose set
-// holds it (math.md M34 to M37); a plane lies in the part of the slab already taken or, before that has room, in
-// as many bytes as the sets have given back when the pass switches
+// holds it (math.md M34 to M37); a plane lies in the part of the slab already taken (SlabStore) or, before that has
+// room, in as many bytes as the sets have given back when the pass switches and as the slab saves by packing its
+// edges
 class ClassPlanes
 {
 public:
@@ -3961,14 +4120,17 @@ public:
     {
         words = (n + 63) / 64;
         plane_words = static_cast<size_t>(n) * words;
-        plane_edges = (plane_words + 1) / 2;
+        plane_room = (plane_words + 1) / 2 * 2;
     }
 
-    // the edges of the slab already taken; no plane may lie in them once the slab is filled again
-    void lend(pair<double, int64_t> *region, size_t room)
+    // the bytes of the edges of the slab already taken, as many words of them; no plane may lie in them once the
+    // slab is filled again; saved is what the slab would take beyond its bytes if its edges were pairs: with the
+    // planes in it the words of slab and planes are still at most those of pairs (math.md M64)
+    void lend(byte *region, size_t room, size_t saved)
     {
         this->region = region;
         this->room = room;
+        this->saved = saved;
     }
 
     void addAllowance(size_t bytes)
@@ -3979,12 +4141,12 @@ public:
     // whether that many planes fit, given the bytes about to be freed for them
     bool fits(size_t count, size_t bytes) const
     {
-        return count <= room / plane_edges + bytes / (plane_words * sizeof(uint64_t));
+        return count <= room / plane_room + (bytes + saved) / (plane_words * sizeof(uint64_t));
     }
 
     bool canAdd() const
     {
-        return !spare.empty() || hasSlot() || plane_words * sizeof(uint64_t) <= allowance;
+        return !spare.empty() || hasSlot() || owned + plane_words * sizeof(uint64_t) <= allowance + saved;
     }
 
     // a class whose plane is empty
@@ -4001,7 +4163,7 @@ public:
             {
                 plane.own.assign(plane_words, 0);
                 plane.bits = plane.own.data();
-                allowance -= plane_words * sizeof(uint64_t);
+                owned += plane_words * sizeof(uint64_t);
             }
             plane.rows.assign(words, 0);
             spare.push_back(std::move(plane));
@@ -4104,44 +4266,35 @@ public:
         planes.clear();
         spare.clear();
         slots = 0;
+        owned = 0;
         allowance = 0;
-    }
-
-    // the most edges of the slab the planes have written over since the last call
-    size_t takeUsed()
-    {
-        size_t edges = used;
-        used = 0;
-        return edges;
     }
 
 private:
     int words;
     size_t plane_words;
-    // the edges whose place a plane takes: it starts where an edge does
-    size_t plane_edges;
-    static_assert(sizeof(pair<double, int64_t>) == 2 * sizeof(uint64_t) &&
-                  alignof(pair<double, int64_t>) >= alignof(uint64_t) &&
-                  is_trivially_destructible_v<pair<double, int64_t>>);
+    // the words whose place a plane takes: it starts where an edge does, of one word or of two
+    size_t plane_room;
     // the spare planes are all zero
     vector<Plane> planes, spare;
-    pair<double, int64_t> *region = nullptr;
+    // the slab lent and its size in words
+    byte *region = nullptr;
     size_t room = 0;
     size_t slots = 0;
-    size_t used = 0;
-    // the bytes the sets gave back, less those of the planes of their own
+    // the bytes the sets gave back, those the slab saves, and those of the planes outside it
     size_t allowance = 0;
+    size_t saved = 0;
+    size_t owned = 0;
 
     bool hasSlot() const
     {
-        return (slots + 1) * plane_edges <= room;
+        return (slots + 1) * plane_room <= room;
     }
 
     uint64_t *takeSlot()
     {
-        uint64_t *bits = new (region + slots * plane_edges) uint64_t[plane_words]();
+        uint64_t *bits = new (region + slots * plane_room * sizeof(uint64_t)) uint64_t[plane_words]();
         slots++;
-        used = max(used, slots * plane_edges);
         return bits;
     }
 
@@ -4361,26 +4514,26 @@ public:
         return planar;
     }
 
-    // the edges of the slab already taken, whose place the class planes may use until giveBack, and how many are left
-    // before it; called every PLANE_BLOCK edges, and moves to the planes if they are worth it
-    void lend(pair<double, int64_t> *region, size_t room, size_t left)
+    // the bytes of the edges of the slab already taken, as many words of them, whose place the class planes may use
+    // until giveBack, and how many edges are left; called every PLANE_BLOCK edges, before they are made again past
+    // the planes (SlabStore::renew), and moves to the planes if they are worth it
+    void lend(byte *region, size_t room, size_t left, size_t saved = 0)
     {
-        planes.lend(region, room);
+        planes.lend(region, room, saved);
         if (!planar && !lists && isWorthPlanes(left))
         {
             toPlanes();
         }
     }
 
-    // leaves the slab before it is filled again; how many of its edges the planes wrote over
-    size_t giveBack()
+    // leaves the slab before it is filled again, which makes its edges again (SlabStore::resize)
+    void giveBack()
     {
         if (planar)
         {
             toSets();
         }
-        planes.lend(nullptr, 0);
-        return planes.takeUsed();
+        planes.lend(nullptr, 0, 0);
     }
 
     void finish(vector<Interval> &intervals)
@@ -7546,6 +7699,9 @@ class Coboundary
     // union-find, the h1 pass's vertex lists, the row buffers and the h0 flags
     static constexpr size_t VERTEX_BYTES = 256;
     using Entry = pair<double, int64_t>;
+    // the same for packed edges, whose sort makes up to one part per 8 edges
+    static constexpr size_t PACKED_SPARE_BYTES = Persistence::SORT_SPARE_EDGES * sizeof(uint64_t) +
+                                                 (Persistence::SORT_SPARE_EDGES / 8 + 1) * sizeof(size_t);
     using Heap = priority_queue<Entry, vector<Entry>, greater<Entry>>;
     // the most vertices whose edges are withheld: three planes of 8 MiB each
     static constexpr int WITHHOLD_VERTICES = 8192;
@@ -8069,19 +8225,20 @@ private:
     // paid for; the live h1 sets are not counted, as nothing bounds them in advance
     template <class Distances>
     static size_t getSlabLimit(const Distances &distances, size_t held, size_t edges, const Options &options,
-                               size_t adjacency, bool holdsGrid = false)
+                               size_t adjacency, bool holdsGrid = false, bool packed = false)
     {
         if (!options.memory_budget)
         {
             return SLAB_EDGES;
         }
         int n = distances.size();
-        size_t fixed = distances.getBytes() + held + adjacency + SORT_SPARE_BYTES +
+        size_t fixed = distances.getBytes() + held + adjacency + (packed ? PACKED_SPARE_BYTES : SORT_SPARE_BYTES) +
                        static_cast<size_t>(n) * VERTEX_BYTES;
+        size_t record = packed ? sizeof(uint64_t) : sizeof(Entry);
         size_t budget = *options.memory_budget;
         auto getLimit = [&]()
         {
-            return max(budget > fixed ? (budget - fixed) / sizeof(Entry) : 0, MIN_SLAB_EDGES);
+            return max(budget > fixed ? (budget - fixed) / record : 0, MIN_SLAB_EDGES);
         };
         // the slab pass builds a grid only for several slabs: charging it when one slab fits would split the
         // edges, and the second pass would cost more than the grid saves; the cutoff's grid is held anyway
@@ -8229,8 +8386,13 @@ private:
         }
         // a trial needs the lists, whose first entries are the witness candidates
         bool lists = useLists(first, false) || (!prefix && !trials.empty());
+        bool packed = false;
+        if constexpr (is_same_v<Distances, DistanceMatrix>)
+        {
+            packed = n > 1 && n <= Edge::PACKED_VERTICES && distances.getFloats(1);
+        }
         size_t slabLimit = getSlabLimit(distances, held, first, options, getAdjacency(first, lists),
-                                        grid.has_value());
+                                        grid.has_value(), packed);
         vector<Interval> intervals;
         vector<Interval> h0;
         {
@@ -8251,15 +8413,19 @@ private:
             bool stopped = false;
             // the edges up to here were taken from the certified prefix
             double skipped = -numeric_limits<double>::infinity();
-            auto consume = [&](vector<pair<double, int64_t>> &slab)
+            auto consume = [&](auto &slab)
             {
                 auto started = Clock::now();
                 slabs++;
+                // under a budget the planes get no credit for the bytes packing saves
+                size_t saved = options.memory_budget ? 0 : slab.size() * (sizeof(Entry) - sizeof(slab[0]));
+                size_t words = sizeof(slab[0]) / sizeof(uint64_t);
                 for (size_t start = 0; start < slab.size() && !stopped; start += ActiveH1::PLANE_BLOCK)
                 {
-                    pass.lend(slab.data(), start, slab.size() - start);
-                    for (auto [value, key] : span(slab).subspan(start, min(ActiveH1::PLANE_BLOCK, slab.size() - start)))
+                    pass.lend(slab.getBytes(), start * words, slab.size() - start, saved);
+                    for (const auto &record : slab.renew(start).first(min(ActiveH1::PLANE_BLOCK, slab.size() - start)))
                     {
+                        auto [value, key] = Edge::unpack(record);
                         if (value <= skipped)
                         {
                             continue;
@@ -8286,10 +8452,9 @@ private:
                 }
                 if (pass.isPlanar())
                 {
-                    pass.lend(slab.data(), stopped ? 0 : slab.size(), 0);
+                    pass.lend(slab.getBytes(), (stopped ? 0 : slab.size()) * words, 0, saved);
                 }
-                // the edges it wrote over live again before the next fill
-                uninitialized_value_construct_n(slab.data(), pass.giveBack());
+                pass.giveBack();
                 consuming += Milliseconds(Clock::now() - started).count();
                 return !stopped;
             };
@@ -8434,7 +8599,17 @@ private:
                                                  getAdjacency(all, lists && useLists(all, true)), grid.has_value());
                     }
                 }
-                Persistence::fillEdges(distances, threshold, *histogram, slabLimit, consume, grid ? &*grid : nullptr);
+                if constexpr (is_same_v<Distances, DistanceMatrix>)
+                {
+                    if (packed)
+                    {
+                        Persistence::fillEdges<uint64_t>(distances, threshold, *histogram, slabLimit, consume);
+                    }
+                }
+                if (!packed)
+                {
+                    Persistence::fillEdges(distances, threshold, *histogram, slabLimit, consume, grid ? &*grid : nullptr);
+                }
             }
             // the grid goes before the output grows
             grid.reset();
