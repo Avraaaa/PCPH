@@ -153,7 +153,7 @@ public:
 
     // a sorted slab holds an edge as (length, key) or, up to PACKED_VERTICES vertices and with float32 lengths, as
     // one word: the bits of the length, then v, then u, which orders the edges the same way (math.md M64)
-    // idea from: Nanda, Perseus 6.1, a float32 length and an index in one word
+    // idea from: Nanda, Perseus after 6.1.0 (commit 9f853f6), a float32 length and an index in one word
     static constexpr int PACKED_VERTICES = 1 << 16;
 
     static void pack(double value, int u, int v, pair<double, int64_t> &record)
@@ -692,7 +692,7 @@ public:
         return sqrt(*min_element(largest.begin(), largest.end()));
     }
 
-    // idea from: Takes and Kosters (2013), eccentricity bounds for the exact radius of a graph
+    // idea from: Takes and Kosters (2013), eccentricity bounds; the same loop before: Dragan, Habib and Viennot (2018)
     // the enclosing radius from a few full rows, to the bit getRadius's, with no triangle inequality: a landmark f
     // bounds every eccentricity from below, Q(i, f) <= e(i), and a candidate's full row bounds the radius from
     // above; the candidate is the lowest bound, its farthest point the next landmark, which lifts its bound to its
@@ -6493,11 +6493,11 @@ private:
     }
 
     // idea from: Boissonnat and Pritam (2020), edge domination, and Dey, Fan and Wang (2014), annotation transfer; the
-    // star of the fresh edge uv without its reduction, when its earlier link C (the candidates of depth 1) is taken
-    // apart to a vertex by removing dominated ones (math.md): if no live set of dimension 2 to top
-    // touches an edge uw, vw with w in C, every new simplex past the first triangle has an empty set (M11); if one
-    // does, the sets are written down through the contraction of C that its dismantling gives (M16, M18), and every
-    // later bar is the one the reduction would give, though the sets can differ from its own; whether it was done
+    // star of the fresh edge uv without its reduction, whose earlier link C is the candidates of depth 1
+    // (math.md): if no live set of dimension 2 to top touches an edge uw, vw with w in C, and C is dismantled to
+    // a vertex or, for h2 alone, connected, every new simplex past the first triangle has an empty set (M11); if one
+    // does and C is dismantled, the sets are written down by its contraction (M16, M18; the same rule before: Bertrand
+    // and Najman (2024), Morse frames), and every later bar is the reduction's, its sets maybe not; whether it was done
     bool addStar(int u, int v, vector<Interval> &intervals)
     {
 #if defined(HOMOLOGY_NO_STARS)
