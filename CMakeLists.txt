@@ -14,6 +14,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+include(GNUInstallDirs)
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
     message(WARNING "PCPH is tested with GCC 13 and later")
@@ -33,11 +34,11 @@ endif()
 add_executable(ph_cli src/homology.cpp)
 target_link_libraries(ph_cli PRIVATE pcph_flags)
 
-add_library(pcph src/pcph.cpp)
+add_library(pcph STATIC src/pcph.cpp)
 add_library(pcph::pcph ALIAS pcph)
 target_include_directories(pcph PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>)
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_compile_features(pcph PUBLIC cxx_std_20)
 target_link_libraries(pcph PRIVATE $<BUILD_INTERFACE:pcph_flags>)
 
@@ -51,7 +52,6 @@ if(PCPH_BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 install(TARGETS pcph EXPORT pcph-targets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
