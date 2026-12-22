@@ -15,7 +15,10 @@ SOURCE = os.path.join(ROOT, 'src', 'homology.cpp')
 REDZED = os.path.join(ROOT, 'external', 'competitors', 'redzed', 'python', 'cpp', 'redzed.cpp')
 # optional: Koyama, Memoli, Robins and Turner's H1-only code, built when its header libraries are present
 PERSEUS = os.path.join(ROOT, 'external', 'competitors', 'perseus')
-FAST = ['-O3', '-march=native', '-DNDEBUG', '-static']
+# g++ stops inlining once a large file has grown by 40%, so code added anywhere can take a call in a hot loop out of line
+# so the cap is lifted for every engine, as perseus and redzed gain from it too
+INLINE = ['--param', 'inline-unit-growth=1000']
+FAST = ['-O3', '-march=native', '-DNDEBUG', '-static', *INLINE]
 # MinGW GCC has no AddressSanitizer: trap on undefined behaviour and check container bounds instead; a float
 # converted to an integer it cannot hold is not in -fsanitize=undefined, so it is named
 CHECK = ['-O1', '-g', '-fsanitize=undefined,float-cast-overflow', '-fsanitize-undefined-trap-on-error', '-D_GLIBCXX_ASSERTIONS', '-static']
@@ -62,6 +65,17 @@ compile('c++20', CHECK + ['-DHOMOLOGY_GENERAL_ALL', '-DHOMOLOGY_SHADOW_SKIP', '-
 # the same again on neighbour rows, each star on planes of its own
 compile('c++20', CHECK + ['-DHOMOLOGY_GENERAL_ALL', '-DHOMOLOGY_ACTIVE_ROWS', '-DHOMOLOGY_SHADOW_SKIP',
                           '-DHOMOLOGY_NO_WITHHOLD', '-DHOMOLOGY_STAR_MIN=1'], SOURCE, 'ph_cli_check_general_rows')
+# every h1 edge on the class planes, in slabs that end a few times a run, and with two planes at most in
+# slabs of a few edges, so that the pass goes back to its sets again and again, and a whole stream of 2,000 edges at most
+compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_PLANES', '-DHOMOLOGY_SLAB_EDGES=1000', '-DHOMOLOGY_ALL_BANDS'], SOURCE,
+        'ph_cli_check_planes')
+compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_PLANES', '-DHOMOLOGY_MAX_PLANES=2', '-DHOMOLOGY_SLAB_EDGES=64',
+                          '-DHOMOLOGY_STREAM_EDGES=2000', '-DHOMOLOGY_ALL_BANDS'], SOURCE, 'ph_cli_check_planes_few')
+# every band of a packed stream asked for its safe edges, on the sets until the pass moves by its own rule;
+# the two builds above ask on the planes
+compile('c++20', CHECK + ['-DHOMOLOGY_ALL_BANDS', '-DHOMOLOGY_SLAB_EDGES=1000'], SOURCE, 'ph_cli_check_bands')
+# clouds of whole numbers over 1 or 255 in every dimension, in slabs of 500 edges
+compile('c++20', CHECK + ['-DHOMOLOGY_WHOLE_DIMENSION=1', '-DHOMOLOGY_SLAB_EDGES=500'], SOURCE, 'ph_cli_check_whole')
 # the h1 slabs against a plain sort, for every cap
 compile('c++20', CHECK, os.path.join(ROOT, 'tests', 'slabs.cpp'), 'test_slabs')
 # the forced builds keep testing cohomology on inputs the default build sends to the active passes; the sparse one
@@ -75,12 +89,13 @@ compile('c++20', CHECK + ['-DHOMOLOGY_FORCE_DENSE', '-DHOMOLOGY_NO_ACTIVE', '-DH
 compile('c++17', FAST, REDZED, 'redzed', ['-lpsapi'])
 perseusSource = os.path.join(PERSEUS, 'src', 'perseus.cpp')
 if os.path.exists(perseusSource):
-    # its Makefile's flags, static; two and a half minutes, so only when its sources are newer than the binary
+    # its Makefile's flags, static and without the cap; two and a half minutes, so only when its sources or this
+    # script are newer than the binary
     target = os.path.join(OUT, 'perseus.exe')
-    sources = [perseusSource] + [os.path.join(PERSEUS, 'include', 'perseus', name)
+    sources = [perseusSource, os.path.abspath(__file__)] + [os.path.join(PERSEUS, 'include', 'perseus', name)
                                  for name in os.listdir(os.path.join(PERSEUS, 'include', 'perseus'))]
     if not os.path.exists(target) or max(map(os.path.getmtime, sources)) > os.path.getmtime(target):
-        compile('c++17', ['-O3', '-march=native', '-static', '-pthread', f'-I{os.path.join(PERSEUS, "include")}'],
+        compile('c++17', ['-O3', '-march=native', '-static', *INLINE, '-pthread', f'-I{os.path.join(PERSEUS, "include")}'],
                 perseusSource, 'perseus')
 else:
     print('skipped perseus: clone viditnanda/perseus into external/competitors/perseus')

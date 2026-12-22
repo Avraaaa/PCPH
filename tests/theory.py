@@ -1,10 +1,10 @@
 # /// script
 # requires-python = ">=3.10"
 # ///
-"""Brute force for docs/math.md, on small random graphs, K = 1 to 6; its section 10 says what is checked and what is not.
+"""Brute force for docs/math.md, on small random graphs, K = 1 to 6; its section 11 says what is checked and what is not.
 usage: uv run tests/theory.py CASES SEED [MUTANT]. A mutant breaks one hypothesis on purpose and must be caught:
-acyclic guard connected witness row cover rank install stale"""
-import itertools, math, random, re, sys
+acyclic guard connected witness row cover rank install stale part hole missing flags apex project summary passed renumber"""
+import itertools, math, random, re, sys, struct
 from fractions import Fraction
 
 def bits(m):
@@ -91,7 +91,7 @@ def components(adj, C):
         out.append(c); C &= ~c
     return out
 
-MUTANTS = 'acyclic guard connected witness row cover rank install stale'.split()
+MUTANTS = 'acyclic guard connected witness row cover rank install stale part hole missing flags apex project summary passed renumber single zero early active unwitnessed rows oneend half noresidual strict lower centre'.split()
 count = {}
 def tick(name, ok=True, info=None):
     c = count.setdefault(name, [0, 0]); c[0] += 1
@@ -268,7 +268,7 @@ def run_installed(n, K, edges, rng):
                 for f in contract(*d, s & ~root): q ^= S.R[k].get(f | 1 << u, 0) ^ S.R[k].get(f | 1 << v, 0)
                 if q and BAD != 'install': new.append((k, s, q))
             for k, s, q in new: S.R[k][s] = q
-            c = lambda t: contract(*d, t)
+            c = lambda t: contract(*d, t); check_growth(S, u, v, C, d, K)
             for s, k in walk(S.adj, root, 1, C, S.n):         # d c + c d = id on every simplex of the whole link
                 t = s & ~root; left = set(); valid = True
                 for f in c(t):
@@ -281,6 +281,61 @@ def run_installed(n, K, edges, rng):
             if any(k > 1 for k, _, _ in new): tick('   (some set of degree 2 or more not empty)')
         else:
             for s, k in walk(S.adj, root, 1, C, K + 1): S.put(s, k, rank)
+        S.join(u, v)
+    return S
+
+def check_growth(S, u, v, C, d, K):
+    """M46: the sets written while the link grows back, against the contraction read at once"""
+    root = 1 << u | 1 << v; a, steps = d; own = {1 << a}; s_of = dict(steps); order = {w: i for i, (w, _) in enumerate(steps, 1)}; psi = {}
+    get = lambda t: S.R[t.bit_count()].get(t | 1 << u, 0) ^ S.R[t.bit_count()].get(t | 1 << v, 0)
+    cliques = [s & ~root for s, k in walk(S.adj, root, 1, C, K) if k > 1]
+    for w in bits(C): tick('M46 any common neighbour gives the edge its set', get(1 << w) == get(1 << a))
+    for b in bits(C):
+        if C & ~S.adj[b] != 1 << b: continue
+        fold = [(w, b) for w in bits(C & ~(1 << b))]
+        for t in cliques:
+            want = 0
+            for f in contract(b, fold, t): want ^= get(f)
+            tick('M46 a cone at once = the contraction', (0 if t >> b & 1 else get(t | 1 << b)) == want)
+    for t in sorted(cliques, key=lambda t: (max(order.get(b, 0) for b in bits(t)), t.bit_count())):
+        w = max(bits(t), key=lambda b: order.get(b, 0))
+        if order.get(w, 0) == 0: psi[t] = 0 if t >> a & 1 else get(t | 1 << a)
+        elif t >> s_of[w] & 1: psi[t] = 0
+        else: psi[t] = get(t | 1 << s_of[w]) ^ psi[t & ~(1 << w) | 1 << s_of[w]]
+        want = 0
+        for f in contract(a, steps, t): want ^= get(f)
+        tick('M46 growing back = the contraction', psi[t] == want)
+
+def run_parts(n, K, edges, rng):
+    """M50 and M51: write the part of a star whose link folds up, or all but one edge of the link, and process the rest"""
+    S = State(n, K)
+    for rank, (u, v) in enumerate(edges, 1):
+        C = S.adj[u] & S.adj[v]; root = 1 << u | 1 << v; adj = S.adj; U = 0; d = None
+        if C and rng.random() < 0.9:
+            holes = [(x, y) for x in bits(C) for y in bits(C & S.adj[x]) if x < y and not C & S.adj[x] & S.adj[y]]
+            if holes and K > 1 and rng.random() < 0.6:
+                x, y = rng.choice(holes); cut = list(S.adj); cut[x] &= ~(1 << y); cut[y] &= ~(1 << x); d = dismantle(cut, C, rng)
+                if d: adj, U = cut, C; tick('   (M51: a link folds up without one edge)')
+            if not d:
+                a = rng.choice(list(bits(C))); U = 1 << a; steps = []; more = True
+                while more:
+                    more = False
+                    for w in bits(C & ~U):
+                        m = S.adj[w] & U; tops = [s for s in bits(m) if not m & ~S.adj[s] & ~(1 << s)]
+                        if tops and rng.random() < 0.9: steps.append((w, rng.choice(tops))); U |= 1 << w; more = True
+                d = a, steps
+                if U != C: tick('   (M50: a link folds up in part)')
+        new = []; done = set()
+        if d:
+            for s, k in walk(adj, root, 1, U, K + 1):
+                q = 0; done.add(s)
+                for f in contract(*d, s & ~root) if k <= K else (): q ^= S.R[k].get(f | 1 << u, 0) ^ S.R[k].get(f | 1 << v, 0)
+                if q: new.append((k, s, q))
+        for k, s, q in new: S.R[k][s] = q
+        rest = [(s, k) for s, k in walk(S.adj, root, 1, C, K + 1) if s not in done]
+        if BAD == 'hole' and adj is not S.adj: rest = []
+        if BAD == 'part' and done: rest = [(s, k) for s, k in rest if k != 2]
+        for s, k in sorted(rest, key=lambda q: q[1]): S.put(s, k, rank)
         S.join(u, v)
     return S
 
@@ -301,6 +356,43 @@ def oracle(n, K, edges):
             if at[j] != at[i]: bars.append((seq[j].bit_count() - 1, at[j], at[i]))
     inf = [(s.bit_count() - 1, at[i]) for i, s in enumerate(seq) if i not in paired and 2 <= s.bit_count() <= K + 1]
     return sorted(bars), sorted(inf)
+
+def check_lazy(rng):
+    """M52: the mask's tests tried one after another, on random planes, against all of them at once and against T read off its definition; deaths only,
+    no listings"""
+    K, m = rng.randint(2, 6), rng.randint(1, 8); p = rng.choice([0.5, 0.8, 0.95])
+    old = {e for e in itertools.combinations(range(K), 2) if rng.random() < p}; now = {e for e in old if rng.random() < 0.9}
+    def exact(P): return {a for a in range(K) if all(e in P for e in itertools.combinations([b for b in range(K) if b != a], 2))}
+    T = set(range(K))
+    for e in itertools.combinations(range(K), 2):
+        if e not in old: T &= set(e[:1] if BAD == 'flags' and K > 2 else e)
+    tick('M52(b) the vertices on every missing edge', T == exact(old), (K, old)); tick('M52(b) they stay enough after deaths', exact(now) <= T, (K, old, now))
+    N, W, B = ({z for z in range(m) if rng.random() < q} for q in (0.9, 0.8, 0.2)); R = [{z for z in range(m) if rng.random() < p} for _ in range(K)]
+    miss = {z: sum(z not in R[b] for b in range(K)) for z in range(m)}
+    refused = {z for z in range(m) if z in B or any(all(z in R[b] for b in range(K) if b != a) for a in T)}
+    pair = K >= 3 and (0, 1) not in now
+    full = (N & W) - ({z for z in refused if z in R[K - 1]} if pair else refused)
+    def lazy():
+        A = (N & W) - B; sure = {z for z in N & W if z not in R[K - 1]} if pair else set()
+        def on(): left = N - sure; return bool(left) and min(left) in A
+        if on(): sure |= {z for z in A if miss[z] >= (1 if BAD == 'missing' else 2)}
+        if on() and len(T) < K: sure |= A - refused
+        return sure
+    def prefix(S): left = N - S; return {z for z in S & N if not left or z < min(left)}
+    S = lazy(); tick('M52(a), (c) the lazy run = the full run', S <= full and prefix(S) == prefix(full), (K, m, N, W, B, R, T, S, full))
+
+def check_apex(rng):
+    """M55: the search for an apex on random graphs; every step drops the candidate it tried"""
+    m = rng.randint(1, 9); p = rng.choice([0.5, 0.8, 0.95]); N = [{w} for w in range(m)]
+    for a, b in itertools.combinations(range(m), 2):
+        if rng.random() < p: N[a].add(b); N[b].add(a)
+    true = {a for a in range(m) if len(N[a]) == m}; A = set(range(m)); steps = 0; found = None
+    while A and found is None:
+        a = min(A); left = [x for x in range(m) if x not in N[a]]; steps += 1
+        if not left: found = a
+        elif BAD == 'apex': A -= N[left[0]] | {a}
+        else: A &= N[left[0]] - {left[0]}                # x misses a, so it is no apex either
+    tick('M55 the apexes are the intersection', true == set(range(m)).intersection(*N), (m, N)); tick('M55 the search finds one iff there is one', (found in true) if true else found is None, (m, N, found, true)); tick('M55 steps <= vertices', steps <= m)
 
 def check_rounding(rng):
     """M40 to M42, in doubles; the fused sum is rounded once from exact fractions"""
@@ -328,6 +420,39 @@ def check_rounding(rng):
     elif f >> 3 <= byte <= last - 1 >> 3: tick('   (M41: kept, then refused by the exact test)')
     a, b = sorted((l, rng.random() * top)); m = a + (b - a) * rng.random()
     if a <= m <= b: tick('M41 a byte at an older scale', bucket(a, old) >> 3 <= bucket(m, old) >> 3 <= bucket(b, old) >> 3)
+
+def check_single(rng):
+    """M63: float32 lengths, finite and at least 0, of any bits and near each other, widened when they are read"""
+    single = lambda q: struct.unpack('<f', struct.pack('<f', q))[0]
+    for _ in range(2):
+        near = struct.unpack('<I', struct.pack('<f', rng.random() * 10))[0]
+        a = rng.choice([rng.randrange(0x7f800000), rng.randrange(0x00900000), near])
+        b = min(max(a + rng.randint(-2, 2), 0), 0x7f7fffff)
+        x, y = (struct.unpack('<f', struct.pack('<I', q))[0] for q in (a, b))
+        tick('M63 a float is a double and comes back', struct.pack('<f', x) == struct.pack('<I', a))
+        tick('M63 the order is kept', (x < y, x == y) == (a < b, a == b))
+        long = x + rng.choice([2.0 ** -30, rng.random()])
+        held = single(long) if BAD == 'single' else long
+        tick('M63 a weighted length is kept', held == long)
+        if single(long) != long: tick('   (M63: a weighted length that is no float)')
+
+def check_packed(rng):
+    """M64: an edge of float32 length in one word of 8 bytes"""
+    def edge():
+        length = rng.choice([0.0, -0.0, 1.0, 1 + 2.0 ** -23, struct.unpack('<f', struct.pack('<I', rng.randrange(0x7f800000)))[0]])
+        top = rng.choice([4, 300, 1 << 16])
+        u, v = sorted(rng.sample(range(top - 4, top), 2))
+        return length, u, v
+    def pack(length, u, v):
+        bits32 = struct.unpack('<I', struct.pack('<f', length if BAD == 'zero' else length + 0.0))[0]
+        return bits32 << 32 | v << 16 | u
+    for _ in range(4):
+        a, b = edge(), edge()
+        if rng.random() < 0.4: b = (a[0] if a[0] else -a[0], b[1], b[2])
+        order = lambda e: (e[0], e[2] * (e[2] - 1) // 2 + e[1])
+        tick('M64 the words order as the edges', (pack(*a) < pack(*b)) == (order(a) < order(b)), (a, b))
+        word = pack(*a)
+        tick('M64 and give them back', word < 1 << 64 and (struct.unpack('<f', struct.pack('<I', word >> 32))[0], word & 0xffff, word >> 16 & 0xffff) == a)
 
 class Inverse:
     """the engine's lazy inverse lists (InverseSets): entries stay behind until a list marked stale is cleaned"""
@@ -377,10 +502,182 @@ def check_slots(rng):
             tick('M44 slots: the order of the lists of keys', got == keyed.get(b) or BAD == 'stale')
             if got != sorted(got): tick('   (M44: a clean list, not in key order)')
 
+def check_search(n, edges):
+    """M59 to M61: H1 on a plane a class, one violated relation at a time, against the exhaustive reduction after every edge"""
+    adj = [0] * n; comp = list(range(n)); R = {}; bars = []; live = set()             # the reference: sets of births as masks
+    A = {}; rows = {}; ended = []                                                     # the planes and their summaries of rows
+    def mark(p, u, v): A[p][u] |= 1 << v; A[p][v] |= 1 << u; rows[p] |= 1 << u | 1 << v
+    for rank, (u, v) in enumerate(edges, 1):
+        C = adj[u] & adj[v]; d = lambda w: R.get((min(u, w), max(u, w)), 0) ^ R.get((min(v, w), max(v, w)), 0)
+        one = next(iter(live)) if len(live) == 1 and C else None; flags = {bool(d(w)) for w in bits(C)}; before = len(bars)
+        if comp[u] != comp[v]: comp = [comp[u] if c == comp[v] else c for c in comp]
+        elif not C: A[rank] = [0] * n; rows[rank] = 0; mark(rank, u, v); R[u, v] = 1 << rank; live.add(rank)
+        else:
+            R[u, v] = 1 << rank; live.add(rank)
+            for w in bits(C):
+                b = R.get((u, v), 0) ^ d(w)
+                if b:
+                    j = b.bit_length() - 1; R = {z: q ^ b if q >> j & 1 else q for z, q in R.items()}; R = {z: q for z, q in R.items() if q}
+                    live.remove(j); bars += [(j, rank)] * (j != rank)
+            if one is not None:
+                tick('M59 one class: it ends exactly when both flags are met', (one not in live) == (len(flags) == 2), (n, edges[:rank]))
+                tick('M59 one class: the set of the edge', len(flags) == 2 or R.get((u, v), 0) == (1 << one if True in flags else 0))
+            used = sorted(p for p in A if rows[p] >> u & 1 or rows[p] >> v & 1)
+            if len(used) < len(A): tick('   (M61: a class with no edge at u or v)')
+            side = lambda w: sum(((A[p][u] ^ A[p][v]) >> w & 1) << q for q, p in enumerate(used))
+            held = side(next(bits(C))); q = 0; found = 0
+            while q < len(used):
+                w = next((w for w in bits(C) if (side(w) ^ held) >> q & 1), None)
+                if w is None: q += 1; continue
+                b = side(w) ^ held; j = b.bit_length() - 1; gone = used[j]; found += 1
+                for k in bits(b ^ 1 << j):
+                    if BAD != 'project': A[used[k]] = [x ^ y for x, y in zip(A[used[k]], A[gone])]
+                    if BAD != 'summary': rows[used[k]] |= rows[gone]
+                if held >> j & 1: held ^= b
+                held = held & (1 << j) - 1 | held >> j + 1 << j; del used[j], A[gone], rows[gone]; ended.append((gone, rank))
+                if BAD == 'passed': q += 1
+            if found > 1: tick('   (M60: two classes or more end at one edge)')
+            for k in bits(held): mark(used[k], u, v)
+        adj[u] |= 1 << v; adj[v] |= 1 << u; got = {}
+        for p in A:
+            for a in range(n):
+                for b in bits(A[p][a] >> a << a): got[a, b] = got.get((a, b), 0) | 1 << p
+        same = got == R and sorted(ended) == sorted(bars) and set(A) == live
+        tick('M60, M61 the search leaves the sets of the full run after every edge', same, (n, edges[:rank]))
+        for p in live: tick('M62 the edge of a live class holds that class only', R.get(edges[p - 1]) == 1 << p)
+        if not same: return
+
+def check_renumber(n, edges, rng):
+    """M62: the reduction on sets, its numbers given anew between edges, the live classes first in their order; owner is each edge's own number"""
+    adj = [0] * n; comp = list(range(n)); R = {}; birth = {}; owner = {}; new = 0; bars = []; plain = H1Plain(n)
+    for rank, (u, v) in enumerate(edges, 1):
+        if rng.random() < 0.3 and birth:
+            name = {p: q for q, p in enumerate(sorted(birth))}; rest = [z for z in R if owner[z] not in birth]; rng.shuffle(rest)
+            owner = {z: name[owner[z]] for z in R if owner[z] in birth} | {z: len(name) + i for i, z in enumerate(rest)}
+            R = {z: sum(1 << name[p] for p in bits(q)) for z, q in R.items()}; birth = {name[p]: t for p, t in birth.items()}
+            new = 0 if BAD == 'renumber' else len(R)
+            if rest: tick('   (M62: an edge that holds a class and started none alive)')
+            tick('M62 renumbered: no set above its owner, no number twice, none reaching the edges taken', new < rank and sorted(owner.values()) == list(range(len(R))) and all(q.bit_length() - 1 <= owner[z] for z, q in R.items()))
+        C = adj[u] & adj[v]; side = lambda a, b: R.get((min(a, b), max(a, b)), 0)
+        if comp[u] != comp[v]: comp = [comp[u] if c == comp[v] else c for c in comp]
+        else:
+            x = new; new += 1; R[u, v] = 1 << x; birth[x] = rank; owner[u, v] = x
+            for w in bits(C):
+                b = side(u, v) ^ side(u, w) ^ side(v, w)
+                if b:
+                    j = b.bit_length() - 1; R = {z: q ^ b if q >> j & 1 else q for z, q in R.items()}; R = {z: q for z, q in R.items() if q}
+                    if j not in birth: tick('M62 renumbered sets give the bars of the plain run', False, (n, edges)); return
+                    t = birth.pop(j); bars += [(t, rank)] * (t != rank)
+        adj[u] |= 1 << v; adj[v] |= 1 << u; plain.edge(u, v, rank)
+    tick('M62 renumbered sets give the bars of the plain run', (sorted(bars), sorted(birth.values())) == (sorted(plain.bars), sorted(plain.live)), (n, edges))
+
+class H1Plain:
+    """the same reduction with every birth called by its rank"""
+    def __init__(self, n): self.adj = [0] * n; self.comp = list(range(n)); self.R = {}; self.bars = []; self.live = set()
+    def edge(self, u, v, rank):
+        C = self.adj[u] & self.adj[v]; side = lambda a, b: self.R.get((min(a, b), max(a, b)), 0)
+        if self.comp[u] != self.comp[v]: self.comp = [self.comp[u] if c == self.comp[v] else c for c in self.comp]
+        else:
+            self.R[u, v] = 1 << rank; self.live.add(rank)
+            for w in bits(C):
+                b = side(u, v) ^ side(u, w) ^ side(v, w)
+                if b:
+                    j = b.bit_length() - 1; self.R = {z: q ^ b if q >> j & 1 else q for z, q in self.R.items()}
+                    self.live.remove(j); self.bars += [(j, rank)] * (j != rank)
+        self.adj[u] |= 1 << v; self.adj[v] |= 1 << u
+
+def check_bands(n, edges, rng):
+    """M65 to M68: the safe edges of a band first, in any order and with empty sets, then the others in order"""
+    S, T = H1Plain(n), H1Plain(n); i = 0; ranked = list(enumerate(edges))
+    while i < len(edges):
+        band = ranked[i:i + rng.choice([1, 2, 3, 5, 8, 13, 40])]; i += len(band)
+        empty = lambda a, b: not T.R.get((min(a, b), max(a, b)), 0)
+        old, active = T.adj[:], {e for e, q in T.R.items() if q}; upper = old[:]
+        for _, (u, v) in band: upper[u] |= 1 << v; upper[v] |= 1 << u
+        see = upper if BAD == 'early' else old
+        Z = {e for _, e in band if any(empty(e[0], w) and empty(e[1], w) for w in bits(see[e[0]] & see[e[1]]))}
+        unsafe = (set() if BAD == 'active' else active) | (set() if BAD == 'unwitnessed' else {e for _, e in band} - Z)
+        marked = {a for e in unsafe for a in e}; side = lambda a, b: (min(a, b), max(a, b)) in unsafe
+        mode = rng.random()
+        if mode < 0.35: safe = {e for e in Z if not marked & set(e)}          # M67
+        elif mode < 0.7: safe = {e for e in Z if not any(side(e[0], w) or side(e[1], w) for w in bits(upper[e[0]] & upper[e[1]]))}  # M66
+        else:                                         # M68: more marks than the ends of the active edges, one scan in any order
+            marks = (set() if BAD == 'rows' else {a for e in active for a in e}) | set(rng.sample(range(n), rng.randint(0, 2)))
+            for _, (u, v) in rng.sample(band, len(band)):
+                if not (u in marks and v in marks) and ((BAD != 'oneend' and (u in marks or v in marks)) or not old[u] & old[v]):
+                    marks |= {u, v}
+            safe = {e for _, e in band if not marks & set(e)}
+            if safe and active: tick('   (M68: safe edges on the marks while a class is alive)')
+        if safe and active: tick('   (M66: safe edges while a class is alive)')
+        for _, (u, v) in rng.sample(band, len(band)):
+            if (u, v) in safe: T.adj[u] |= 1 << v; T.adj[v] |= 1 << u
+        for rank, e in band:
+            if e not in safe: T.edge(*e, rank)
+        for rank, e in band: S.edge(*e, rank)
+        live = lambda P: {e: q for e, q in P.R.items() if q}
+        ok = live(S) == live(T) and sorted(S.bars) == sorted(T.bars) and S.live == T.live and S.comp == T.comp
+        tick('M66 to M68 sets, bars and components after a band', ok, (n, edges, i))
+        if not ok: return
+
+def ranges(cloud, scale):
+    """M69 to M71: whole numbers over the scale, the slack eta, and the least and greatest length of a square"""
+    unit = Fraction(1, 1 << 53); up = lambda q: math.nextafter(float(q), math.inf); d = len(cloud[0])
+    whole = [[round(x * scale) for x in p] for p in cloud]
+    error = max(abs(Fraction(x) * scale - a) for p, q in zip(cloud, whole) for x, a in zip(p, q))
+    root = up(math.sqrt(d)); farthest = up(Fraction(root) * 2 * max(abs(a) for q in whole for a in q) / scale); rounds = (d + 5) // 2
+    residual = Fraction(up(error / scale)) if error else 0
+    if BAD == 'noresidual': residual = 0
+    slack = up((Fraction(root) * (1 if BAD == 'half' else 2) * residual + (rounds + Fraction(17, 8)) * unit * Fraction(farthest)) / (1 - rounds * unit))
+    if scale == 1 and not error: slack = 0.0
+    centre = lambda square: math.sqrt(square) * (1.0 / scale)
+    return whole, lambda square: (max(0.0, centre(square) - slack), centre(square) + slack), centre
+
+def length_of(x, y, fused):
+    """the engine's length, its sum fused (one rounding, by exact fractions) or not"""
+    total = 0.0
+    for a, b in zip(x, y):
+        diff = a - b; total = float(Fraction(total) + Fraction(diff) ** 2) if fused else total + diff * diff
+    return math.sqrt(total)
+
+def check_ranges(rng):
+    """M69 to M73 on small clouds: whole numbers over 1 or 255, as doubles, floats or a few decimals, some moved off"""
+    n = rng.randint(2, 7); d = rng.choice([1, 2, 3, 17]); scale = rng.choice([1, 255]); top = rng.choice([1, 3, 255]); kind = rng.randrange(4)
+    def coordinate():
+        x = rng.randint(0, top) / scale
+        if kind == 1: x = struct.unpack('<f', struct.pack('<f', x))[0]
+        if kind == 2: x = round(x, 7)
+        if kind == 3: x += rng.uniform(-1, 1) * 2.0 ** -12 / scale
+        return x
+    cloud = [tuple(coordinate() for _ in range(d)) for _ in range(n)]
+    whole, span, centre = ranges(cloud, scale); pairs = list(itertools.combinations(range(n), 2)); fused = rng.random() < 0.5
+    square = {p: sum((a - b) ** 2 for a, b in zip(whole[p[0]], whole[p[1]])) for p in pairs}; length = {p: length_of(cloud[p[0]], cloud[p[1]], fused) for p in pairs}
+    for p in pairs:
+        low, high = span(square[p]); tick('M71 the range holds the length', low <= length[p] <= high, (cloud, p))
+        if scale == 1 and kind < 3: tick('   (M71: whole numbers, the length is the rounded root)', length[p] == math.sqrt(square[p]))
+    s, t = sorted(square.values())[0], sorted(square.values())[-1]; tick('M71 the ends keep the order of the squares', span(s)[0] <= span(t)[0] and span(s)[1] <= span(t)[1])
+    of = lambda table, i, j: table[min(i, j), max(i, j)]; rows = [i for i in range(n)]; rng.shuffle(rows); best = math.inf; read = 0
+    for i in rows:
+        least = span(max(of(square, i, j) for j in range(n) if j != i))[0]
+        if least >= best: continue
+        near = [j for j in range(n) if j != i and (span(of(square, i, j))[1] > least if BAD == 'strict' else span(of(square, i, j))[1] >= least)]
+        read += len(near); best = min(best, max([of(length, i, j) for j in near], default=0.0))
+    radius = min(max(of(length, i, j) for j in range(n) if j != i) for i in range(n)); tick('M72 the enclosing radius', best == radius, cloud)
+    if read < len(pairs): tick('   (M72: fewer pairs measured than there are)')
+    limit = rng.choice([radius, length[rng.choice(pairs)], span(max(square.values()))[1]]); buckets = rng.choice([1, 2, 5, 40]); factor = buckets / limit if limit > 2.0 ** -1000 else 0.0
+    bucket = lambda x: min(int(x * factor), buckets - 1); fast = {}; edge = {}
+    for p in pairs:
+        low, high = span(square[p])
+        if low > limit: continue
+        if high <= limit and (bucket(low) == bucket(high) or BAD == 'lower'): fast[p] = bucket(low); edge[p] = centre(square[p]) if BAD == 'centre' else length[p]; tick('   (M73: a bucket without the length)')
+        elif length[p] <= limit: fast[p] = bucket(length[p]); edge[p] = length[p]
+    tick('M73 buckets as from the lengths', fast == {p: bucket(length[p]) for p in pairs if length[p] <= limit}, (cloud, limit))
+    key = lambda p: (p[1], p[0]); order = sorted(fast, key=lambda p: (fast[p], edge[p], key(p)))
+    tick('M73 the edges in order, with their lengths', [(p, edge[p]) for p in order] == [(p, length[p]) for p in sorted((p for p in pairs if length[p] <= limit), key=lambda p: (length[p], key(p)))], (cloud, limit))
+
 if __name__ == '__main__':
     cases, seed = int(sys.argv[1]), int(sys.argv[2]); BAD = sys.argv[3] if len(sys.argv) > 3 else None
     if cases < 1 or BAD not in [None] + MUTANTS: sys.exit('cases must be positive, and a mutant one of: ' + ' '.join(MUTANTS))
-    rng = random.Random(seed); check_order()
+    rng = random.Random(seed); check_order(); planes = random.Random(seed + 1); loops = random.Random(seed + 2); floats = random.Random(seed + 3); packed = random.Random(seed + 4); bands = random.Random(seed + 5); wholes = random.Random(seed + 6)
     for i in range(cases):
         K = rng.randint(1, 6); n = rng.randint(4, 10 if K > 2 else 9); edges = order_edges(rng, n)
         edges = edges[:rng.randint(len(edges) // 2, len(edges))]
@@ -389,8 +686,21 @@ if __name__ == '__main__':
             edges.sort(key=lambda q: p[q[0]] // 2 == p[q[1]] // 2)
         S = run(n, K, edges, rng)
         if BAD in (None, 'stale'): check_rounding(rng); check_slots(rng)
+        if BAD in (None, 'single'): check_single(floats)
+        if BAD in (None, 'zero'): check_packed(packed)
+        if BAD in (None, 'half', 'noresidual', 'strict', 'lower', 'centre'): check_ranges(wholes)
+        if BAD in (None, 'missing', 'flags'): check_lazy(planes)
+        if BAD in (None, 'apex'): check_apex(planes)
+        if BAD in (None, 'project', 'summary', 'passed', 'renumber'):
+            order = edges                             # some cycles first, so that several classes live together
+            if i % 2: ring = loops.sample(range(n), n); first = {frozenset((ring[a], ring[a - 1])) for a in range(n)}; order = sorted(edges, key=lambda e: frozenset(e) not in first and loops.random() < 0.9)
+            if BAD != 'renumber': check_search(n, order)
+            if BAD in (None, 'renumber'): check_renumber(n, order, loops)
+        if BAD in (None, 'early', 'active', 'unwitnessed', 'rows', 'oneend'): check_bands(n, edges if i % 2 else [tuple(sorted(e)) for e in itertools.islice(itertools.chain(zip(range(n), range(1, n)), [(0, n - 1)]), n)] + [e for e in edges if abs(e[0] - e[1]) not in (1, n - 1)], bands)
         if BAD is None: tick('M1 bars = boundary oracle', (sorted(S.bars), sorted(S.live.values())) == oracle(n, K, edges), (n, K, edges))
         if BAD in (None, 'install'):
             S = run_installed(n, K, edges, rng); tick('M16 bars after installing = boundary oracle', (sorted(S.bars), sorted(S.live.values())) == oracle(n, K, edges), (n, K, edges))
+        if BAD in (None, 'part', 'hole'):
+            S = run_parts(n, K, edges, rng); tick('M50, M51 bars after a partial write = boundary oracle', (sorted(S.bars), sorted(S.live.values())) == oracle(n, K, edges), (n, K, edges))
     for name, (t, bad) in sorted(count.items(), key=lambda q: (q[0][0] == ' ', int((re.findall(r'M(\d+)', q[0]) or [99])[0]), q[0])): print(f'{name:52s} {t:9d} checked {bad:6d} wrong')
     sys.exit(any(bad for _, bad in count.values()))

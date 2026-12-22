@@ -29,6 +29,13 @@ GENERAL = os.environ.get('PH_CLI_GENERAL', os.path.join(BUILD, 'ph_cli_check_gen
 STARS = os.environ.get('PH_CLI_STARS', os.path.join(BUILD, 'ph_cli_check_general_stars.exe'))
 # the same on neighbour rows, each star on planes of its own, masks and stars checked
 STAR_ROWS = os.environ.get('PH_CLI_STAR_ROWS', os.path.join(BUILD, 'ph_cli_check_general_rows.exe'))
+# every h1 edge on the class planes, and with at most two of them in slabs of 64 edges
+PLANES = os.environ.get('PH_CLI_PLANES', os.path.join(BUILD, 'ph_cli_check_planes.exe'))
+FEW = os.environ.get('PH_CLI_FEW', os.path.join(BUILD, 'ph_cli_check_planes_few.exe'))
+# every band of a packed stream asked for its safe edges
+BANDS = os.environ.get('PH_CLI_BANDS', os.path.join(BUILD, 'ph_cli_check_bands.exe'))
+# clouds of whole numbers over a small scale in any dimension
+WHOLE = os.environ.get('PH_CLI_WHOLE', os.path.join(BUILD, 'ph_cli_check_whole.exe'))
 # the budget check needs the checked build's slab cap of 64 edges, whatever PH_CLI names
 CAPPED = os.environ.get('PH_CLI_CAPPED', os.path.join(BUILD, 'ph_cli_check.exe'))
 # the capped build with a whole stream limited to 2,000 edges
@@ -138,13 +145,65 @@ def checkBinary(rng):
             writeBinary(data, values)
             rows = [values[i * (i - 1) // 2:i * (i + 1) // 2] for i in range(n)]
             open(text, 'w').write('\n'.join(' '.join(map(repr, r)) for r in rows) + '\n')
-            options = ['--maxdim', str(maxDim)] + (['--threshold', '5'] if case % 3 == 0 else [])
-            run([OURS, data, '--format', 'binary'] + options, work)
-            binary = bars(os.path.join(work, 'all_intervals'))
+            # a threshold that is an edge exactly, and weights, whose lengths are no floats
+            limit = repr(values[case % len(values)]) if case % 2 and values else '5'
+            options = ['--maxdim', str(maxDim)] + (['--threshold', limit] if case % 3 == 0 else [])
+            if case % 4 == 1:
+                weights = os.path.join(work, 'weights.txt')
+                open(weights, 'w').write('\n'.join(repr(0.1 * (i % 3) / 3) for i in range(n)) + '\n')
+                options += ['--weights', weights]
             run([OURS, text, '--format', 'distance'] + options + ['--engine', 'boundary'], work)
+            expected = bars(os.path.join(work, 'all_intervals'))
+            for engine in (OURS, SPARSE, DENSE, BANDS):
+                run([engine, data, '--format', 'binary'] + options, work)
+                cases += 1
+                if expected != bars(os.path.join(work, 'all_intervals')):
+                    problems.append(f'n = {n}, {options}: {os.path.basename(engine)} on binary and the oracle on text differ')
+        # more than the 65,536 lengths read at once, whole and in the slabs of a budget, against the text
+        n = 400
+        values = [struct.unpack('<f', struct.pack('<f', 1 + rng.random()))[0] for _ in range(n * (n - 1) // 2)]
+        writeBinary(data, values)
+        open(text, 'w').write('\n'.join(' '.join(map(repr, values[i * (i - 1) // 2:i * (i + 1) // 2])) for i in range(n)) + '\n')
+        run([FAST, text, '--format', 'distance', '--maxdim', '1'], work)
+        expected = bars(os.path.join(work, 'all_intervals'))
+        for engine, options in ((OURS, []), (OURS, ['--memory', '1']), (FAST, []), (FAST, ['--memory', '1']), (BANDS, []), (BANDS, ['--memory', '1'])):
+            run([engine, data, '--format', 'binary', '--maxdim', '1'] + options, work)
             cases += 1
-            if binary != bars(os.path.join(work, 'all_intervals')):
-                problems.append(f'n = {n}, {options}: binary and text differ')
+            if not expected or expected != bars(os.path.join(work, 'all_intervals')):
+                problems.append(f'{n} vertices, {os.path.basename(engine)} {options}: binary and text differ')
+        # a budget must count the matrix at 4 bytes a pair: with it, the plane, the sort's buffers and 256 bytes a vertex
+        # paid, the rest of 10 MiB is the slab, 8 bytes an edge (getSlabLimit)
+        paid = 4 * len(values) + 8 * n * ((n + 63) // 64) + 2 ** 20 * 8 + (2 ** 20 // 8 + 1) * 8 + 256 * n
+        out = run([FAST, data, '--format', 'binary', '--maxdim', '1', '--memory', '10'], work)
+        found = re.search(r'slabs of at most (\d+) edges', out)
+        cases += 1
+        if not found or int(found[1]) != (10 * 2 ** 20 - paid) // 8 or expected != bars(os.path.join(work, 'all_intervals')):
+            problems.append(f'a budget of 10 MiB: {found[0] if found else "no stream"}, expected {(10 * 2 ** 20 - paid) // 8}')
+        # a pentagon whose two chords share a band: 02 has an old witness and 03 has none, so the mark that 03 puts on 0
+        # must also hold back 02, which comes before it (math.md M66)
+        chord = struct.unpack('<f', struct.pack('<f', 2.0004))[0]
+        writeBinary(data, [1, chord, 1, 2, 5, 1, 1, 5, 5, 1])
+        # on planes 03, held back with one end at the class, must hold back its other end 0 too (math.md M68)
+        for engine in (BANDS, PLANES):
+            run([engine, data, '--format', 'binary', '--maxdim', '1', '--threshold', '4'], work)
+            cases += 1
+            if bars(os.path.join(work, 'all_intervals'))[(1, 1.0, chord)] != 1:
+                problems.append(f'two chords of a pentagon in one band: {os.path.basename(engine)} did not end the class at the longer one')
+        # the threshold 0.1 lies below the float nearest to it, so the edge stays out (math.md M63)
+        writeBinary(data, [0.1])
+        run([OURS, data, '--format', 'binary', '--maxdim', '1', '--threshold', '0.1'], work)
+        cases += 1
+        if bars(os.path.join(work, 'all_intervals')) != collections.Counter({(0, 0.0, math.inf): 2}):
+            problems.append('an edge just past the threshold was taken')
+        # a square and a hub whose weight makes the spokes 1 + 2^-30 long, which is no float (math.md M63)
+        writeBinary(data, [1, 2, 1, 1, 2, 1, 1, 1, 1, 1])
+        weights = os.path.join(work, 'weights.txt')
+        open(weights, 'w').write('0\n' * 4 + repr(2.0 ** -30) + '\n')
+        for engine in (OURS, FAST, DENSE):
+            run([engine, data, '--format', 'binary', '--maxdim', '1', '--weights', weights], work)
+            cases += 1
+            if (1, 1.0, 1 + 2.0 ** -30) not in bars(os.path.join(work, 'all_intervals')):
+                problems.append(f'{os.path.basename(engine)}: a weighted length was rounded to a float')
         # a first byte of 0x1a, which ends a file read in text mode on Windows, against ripser's binary reader
         values = [struct.unpack('<f', bytes.fromhex('1a00003f'))[0], 1.0, 2.0]
         writeBinary(data, values)
@@ -325,6 +384,15 @@ def checkCutoff(rng):
                 problems.append(f'{name}: the enclosing radius was computed, or not, unexpectedly')
             elif bars(os.path.join(work, 'all_intervals')) != expected:
                 problems.append(f'{name}: bars differ from the {oracle} path')
+            if oracle == 'boundary':
+                # the same streams, trials and resumes with every edge on the class planes
+                for planes in (PLANES, FEW):
+                    out = run([planes, data] + given, work)
+                    if bars(os.path.join(work, 'all_intervals')) != expected:
+                        problems.append(f'{name}: {os.path.basename(planes)} differs from the {oracle} path')
+                    elif planes == FEW and name in ('unit box past the rank limit', 'bridge past the rank limit') and (
+                            'The trial did not stop' not in out or 'Moved to class planes' not in out):
+                        problems.append(f'{name}: {os.path.basename(planes)} did not take its planes past the rank limit')
         # five copies each of 0, 1 and 2 under threshold 2 hold 105 edges and stop after the 80
         # up to length 1; the 12 zero-length merges must still be printed, so compare every h0 line
         open(data, 'w').write('0\n1\n2\n' * 5)
@@ -361,6 +429,262 @@ def checkCutoff(rng):
                 problems.append(f'gate: {os.path.basename(engine)} printed a radius or did not refuse the cloud')
     count = len(clouds) + 1 + 2 + 1
     return f'{count} cutoff clouds, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
+
+
+def checkPlanes(rng):
+    # the class planes of the h1 pass on loops that live long together, against the boundary oracle
+    def circles(r, n, loops, dim, noise, scale):
+        rows = []
+        for _ in range(n):
+            angle, loop = r.uniform(0, 2 * math.pi), r.randrange(loops)
+            p = [math.cos(angle) + 2.2 * (loop % 2), math.sin(angle) + 2.2 * (loop // 2)] + [0.0] * (dim - 2)
+            rows.append([round(scale * (x + r.gauss(0, noise))) for x in p])
+        return rows
+    problems = []
+    moved = {PLANES: 0, FEW: 0}
+    again = dict(moved)
+    # moves on packed edges of inputs with classes in h1, by build and budget, and moves with classes alive in all;
+    # the build that forces planes moves at the first edge, before any class is born
+    packed = {(engine, budget): 0 for engine in (PLANES, FEW) for budget in (False, True)}
+    carried = 0
+    # packed runs that took edges unsorted: on the sets, on the planes, and after going back to the sets
+    unsorted = planar = returned = 0
+    cases = 60
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
+        data = os.path.join(work, 'input.txt')
+        for case in range(cases):
+            # a coarse scale gives many equal lengths, and a threshold leaves classes alive at the end
+            scale = rng.choice([3, 10, 1000])
+            rows = circles(rng, rng.randint(8, 45), rng.randint(1, 4), rng.choice([2, 3, 6]), rng.choice([0, 0.02, 0.15]), scale)
+            open(data, 'w').write(''.join(' '.join(map(str, r)) + '\n' for r in rows))
+            given = ['--format', 'points', '--maxdim', '1']
+            if rng.random() < 0.4:
+                given += ['--threshold', str(rng.choice([0.8, 1.2, 1.7]) * scale)]
+            run([CAPPED, data] + given + ['--engine', 'boundary'], work)
+            expected = bars(os.path.join(work, 'all_intervals'))
+            for engine in (PLANES, FEW):
+                moves = run([engine, data] + given, work).count('Moved to class planes')
+                moved[engine] += moves > 0
+                again[engine] += moves > 1
+                if bars(os.path.join(work, 'all_intervals')) != expected:
+                    problems.append(f'case {case}, {" ".join(given)}: {os.path.basename(engine)} differs from the oracle on\n{rows}')
+            # the same cloud as a float32 matrix, whose slab holds edges of 8 bytes, every second time under a budget
+            singles = [struct.unpack('<f', struct.pack('<f', math.dist(rows[i], rows[j])))[0] for i in range(len(rows)) for j in range(i)]
+            writeBinary(data, singles)
+            text = os.path.join(work, 'text.txt')
+            open(text, 'w').write('\n'.join(' '.join(map(repr, singles[i * (i - 1) // 2:i * (i + 1) // 2])) for i in range(len(rows))) + '\n')
+            given = ['--maxdim', '1'] + given[4:]
+            run([CAPPED, text, '--format', 'distance'] + given + ['--engine', 'boundary'], work)
+            expected = bars(os.path.join(work, 'all_intervals'))
+            for engine in (PLANES, FEW, BANDS, FAST):
+                out = run([engine, data, '--format', 'binary'] + given + (['--memory', '1'] if case % 2 else []), work)
+                if engine in (PLANES, FEW):
+                    packed[engine, bool(case % 2)] += 'Moved to class planes' in out and any(dim == 1 for dim, _, _ in expected)
+                    carried += re.search(r'Moved to class planes, [1-9]\d* classes alive', out) is not None
+                total, onPlanes = map(int, re.search(r'Took (\d+) edges without sorting them, (\d+) on', out).groups())
+                unsorted += engine == BANDS and total > onPlanes
+                planar += engine == PLANES and onPlanes > 0
+                returned += engine == FEW and 'Back to sets' in out and total > onPlanes
+                if bars(os.path.join(work, 'all_intervals')) != expected:
+                    problems.append(f'case {case}, {" ".join(given)}: {os.path.basename(engine)} on packed edges differs from the oracle on\n{rows}')
+        # a fifth of the lengths in a few buckets near 1, the rest in one near 2: bands of many edges with several classes
+        # alive on planes in the slab, where the sort's spare buffer must lie past the planes; and lengths in
+        # five groups, whose later bands do have room for that buffer beside live planes
+        beside = 0
+        for case in range(48):
+            n, r = 30 if case < 24 else 36, random.Random(case)
+            values = [1 + 0.002 * r.random() if r.random() < 0.2 else 1.999 + 0.001 * r.random() for _ in range(n * (n - 1) // 2)]
+            if case >= 24:
+                values = [r.choices([1, 1.15, 1.3, 1.45, 1.999], [2, 1, 1, 1, 5])[0] + 0.0004 * r.random() for _ in values]
+            singles = [struct.unpack('<f', struct.pack('<f', v))[0] for v in values]
+            writeBinary(data, singles)
+            text = os.path.join(work, 'text.txt')
+            open(text, 'w').write('\n'.join(' '.join(map(repr, singles[i * (i - 1) // 2:i * (i + 1) // 2])) for i in range(n)) + '\n')
+            run([CAPPED, text, '--format', 'distance', '--maxdim', '1', '--engine', 'boundary'], work)
+            expected = bars(os.path.join(work, 'all_intervals'))
+            for engine in (PLANES, FEW, BANDS, FAST):
+                out = run([engine, data, '--format', 'binary', '--maxdim', '1'], work)
+                beside += engine == PLANES and int(re.search(r'sorted (\d+) bands beside planes', out)[1]) > 0
+                if bars(os.path.join(work, 'all_intervals')) != expected:
+                    problems.append(f'crowded bands {case}: {os.path.basename(engine)} differs from the oracle')
+        if beside < 10:
+            problems.append(f'a band was sorted beside planes in the slab in {beside} of 48 crowded runs')
+        print(f'crowded bands: {beside} of 48 runs sorted one beside planes in the slab')
+        if unsorted < cases // 2:
+            problems.append(f'edges were taken unsorted on the sets in {unsorted} of {cases} runs')
+        if planar < cases // 2:
+            problems.append(f'edges were taken unsorted on the planes in {planar} of {cases} runs')
+        if returned < cases // 8:
+            problems.append(f'the pass went back to sets and took edges unsorted in {returned} of {cases} runs')
+        if min(packed.values()) < cases // 6 or carried < cases // 2:
+            problems.append(f'the planes were reached on packed edges of inputs with h1 classes in {list(packed.values())} of {cases // 2} runs each, '
+                            f'and with classes alive in {carried} of {2 * cases}')
+        if min(moved.values()) < cases // 2 or min(again.values()) < cases // 4:
+            problems.append(f'the planes were reached by {list(moved.values())} and reached again by {list(again.values())} of {cases}')
+        # two hubs with four leaves in common and nothing else up to the threshold: the third of the three loops finds no
+        # plane with two at most, so the pass goes back to its sets with two classes alive
+        open(data, 'w').write('\n'.join(' '.join('1' if j < 2 <= i else '2' for j in range(i)) for i in range(6)) + '\n')
+        for engine, alive in ((PLANES, 3), (FEW, 2)):
+            out = run([engine, data, '--format', 'distance', '--maxdim', '1', '--threshold', '1'], work)
+            found = bars(os.path.join(work, 'all_intervals'))
+            if found[(1, 1.0, math.inf)] != 3 or f'Back to sets, {alive} classes alive' not in out:
+                problems.append(f'two hubs: {os.path.basename(engine)} gave {sorted(found.items())}, or went back elsewhere')
+        writeBinary(data, [1 if j < 2 <= i else 2 for i in range(6) for j in range(i)])
+        for engine, alive in ((PLANES, 3), (FEW, 2)):
+            for budget in ([], ['--memory', '1']):
+                out = run([engine, data, '--format', 'binary', '--maxdim', '1', '--threshold', '1'] + budget, work)
+                found = bars(os.path.join(work, 'all_intervals'))
+                if (found[(1, 1.0, math.inf)] != 3 or not re.search(r'Moved to class planes, [1-9]\d* classes alive', out) or
+                        f'Back to sets, {alive} classes alive' not in out):
+                    problems.append(f'two hubs, packed: {os.path.basename(engine)} {budget} gave {sorted(found.items())}, or kept its sets')
+        # the same and a path 6 7 8 whose ends are 1.5 apart: with two planes the pass goes back to its sets inside the band
+        # at 1 and stays there with three classes alive, and takes the edge 68 unsorted from the next band
+        writeBinary(data, [1 if j < 2 <= i < 6 or (i, j) in ((7, 6), (8, 7)) else 1.5 if (i, j) == (8, 6) else 2 for i in range(9) for j in range(i)])
+        for engine, alive, taken in ((PLANES, 3, 1), (FEW, 2, 0)):
+            out = run([engine, data, '--format', 'binary', '--maxdim', '1', '--threshold', '1.5'], work)
+            found = bars(os.path.join(work, 'all_intervals'))
+            if (found[(1, 1.0, math.inf)] != 3 or f'Back to sets, {alive} classes alive' not in out or
+                    f'Took 1 edges without sorting them, {taken} on class planes' not in out):
+                problems.append(f'two hubs and a path: {os.path.basename(engine)} gave {sorted(found.items())}, or took other edges')
+        # the fast build takes the planes by its own rule here, with one class and with several; integer coordinates,
+        # as it fuses multiply and add
+        for name, loops, given in (('one loop', 1, []), ('four loops', 4, []), ('four loops, alive at the end', 4, ['--threshold', '1400'])):
+            rows = circles(random.Random(65), 700, loops, 6, 0.05, 1000)
+            open(data, 'w').write(''.join(' '.join(map(str, r)) + '\n' for r in rows))
+            given = ['--format', 'points', '--maxdim', '1'] + given
+            run([CAPPED, data] + given, work)
+            expected = bars(os.path.join(work, 'all_intervals'))
+            out = run([FAST, data] + given, work)
+            if 'Moved to class planes' not in out:
+                problems.append(f'{name}: the fast build kept its sets')
+            elif bars(os.path.join(work, 'all_intervals')) != expected:
+                problems.append(f'{name}: the fast build differs from the checked one, which keeps its sets')
+            elif 'alive' in name and not any(dim == 1 and math.isinf(death) for dim, _, death in expected):
+                problems.append(f'{name}: no class is alive at the end')
+            # the same as a float32 matrix, by the rules of the fast build: when to ask a band, and when to move
+            singles = [struct.unpack('<f', struct.pack('<f', math.dist(rows[i], rows[j])))[0] for i in range(len(rows)) for j in range(i)]
+            writeBinary(data, singles)
+            open(text, 'w').write('\n'.join(' '.join(map(repr, singles[i * (i - 1) // 2:i * (i + 1) // 2])) for i in range(len(rows))) + '\n')
+            given = ['--maxdim', '1'] + given[4:]
+            run([CAPPED, text, '--format', 'distance'] + given, work)
+            expected = bars(os.path.join(work, 'all_intervals'))
+            for budget in ([], ['--memory', '1']):
+                out = run([FAST, data, '--format', 'binary'] + given + budget, work)
+                if bars(os.path.join(work, 'all_intervals')) != expected:
+                    problems.append(f'{name}, packed {budget}: the fast build differs from the checked one on text')
+                elif not re.search(r'Took [1-9]\d* edges without sorting them, [1-9]', out):
+                    problems.append(f'{name}, packed {budget}: no edge was taken unsorted on planes')
+    return f'{2 * cases + 33} inputs on class planes, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
+
+
+def checkWhole(rng):
+    # clouds of whole numbers over 1 or 255, whose lengths come from ranges, against the boundary oracle; and
+    # wide ones on the fast build against itself with one more coordinate, which is the same for all and no whole number:
+    # every length keeps its bits, but the cloud is read as doubles
+    problems = []
+    taken = several = budgets = partly = ties = 0
+    cases = 150
+    with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
+        data = os.path.join(work, 'input.txt')
+
+        def getLength(a, b):
+            # axis after axis, as the engine adds
+            total = 0.0
+            for x, y in zip(a, b):
+                total += (float(x) - float(y)) ** 2
+            return math.sqrt(total)
+
+        betti = lambda: open(os.path.join(work, 'betti_numbers')).read().split('betti numbers')[1]
+
+        def compare(rows, engine, given, name):
+            open(data, 'w').write(''.join(' '.join(r) + '\n' for r in rows))
+            if engine == FAST:
+                other = os.path.join(work, 'other.txt')
+                open(other, 'w').write(''.join(' '.join(r) + ' 0.1234567\n' for r in rows))
+                if 'between whole numbers' in run([FAST, other] + given, work):
+                    problems.append(f'{name}: the coordinate that is no whole number was not seen')
+            else:
+                run([CAPPED, data] + given + ['--engine', 'boundary'], work)
+            expected = bars(os.path.join(work, 'all_intervals')), betti()
+            out = run([engine, data] + given + (['--memory', '1'] if name[1] else []), work)
+            if (bars(os.path.join(work, 'all_intervals')), betti()) != expected:
+                problems.append(f'{name}, {" ".join(given)}: {os.path.basename(engine)} differs on\n{rows if len(rows) < 50 else ""}')
+            return out
+
+        for case in range(cases):
+            # loops with noise on a grid of 0 to 255 or a coarse one, each coordinate written in one of four ways
+            scale, top = rng.choice([(1, 9), (1, 255), (255, 255), (255, 255), (255, 12)])
+            write = rng.choice([lambda x: repr(x), lambda x: f'{x:.7f}', lambda x: repr(struct.unpack('<f', struct.pack('<f', x))[0]),
+                                lambda x: repr(x + rng.uniform(-1, 1) * 2.0 ** -13 / scale)])
+            dim, loops, rows = rng.choice([1, 2, 3, 17, 40]), rng.randint(1, 3), []
+            for _ in range(rng.randint(3, 45)):
+                angle, loop = rng.uniform(0, 2 * math.pi), rng.randrange(loops)
+                p = [0.5 + 0.2 * math.cos(angle) + 0.25 * (loop % 2), 0.5 + 0.2 * math.sin(angle) - 0.25 * (loop // 2)] + [0.02] * dim
+                rows.append([write(min(top, max(0, round(top * (x + rng.gauss(0, 0.01))))) / scale) for x in p[:dim]])
+            given = ['--format', 'points', '--maxdim', '1']
+            if case % 3 == 0:
+                # a loop on a coarse grid, its points moved by whole numbers up to 2 in three more axes and by a hair in all:
+                # clusters of lengths closer than their ranges are wide, one ending at the threshold and one at the edge of
+                # two buckets, half as long
+                scale, off, rows = rng.choice([1, 255]), rng.choice([2.0 ** -13, 2.0 ** -12.01]), []
+                for _ in range(rng.randint(12, 45)):
+                    angle = rng.uniform(0, 2 * math.pi)
+                    p = [1000 * round(4.5 + 3 * math.cos(angle)), 1000 * round(4.5 + 3 * math.sin(angle))] + [rng.randrange(3) for _ in range(3)]
+                    rows.append([repr((x + rng.uniform(-off, off)) / scale) for x in p])
+                lengths = [getLength(a, b) for a, b in itertools.combinations(rows, 2)]
+                given += ['--threshold', repr(sorted(lengths)[int(len(lengths) * rng.uniform(0.1, 0.6))])]
+            elif rng.random() < 0.4:
+                given += ['--threshold', rng.choice(['1e9', str(0.3 * top / scale), str(0.5 * top / scale)])]
+            budget = rng.random() < 0.25
+            out = compare(rows, WHOLE, given, (case, budget))
+            found = re.search(r'Measured (\d+) of (\d+) edges', out)
+            taken += found is not None
+            partly += found is not None and int(found[1]) < int(found[2])
+            several += found is not None and re.search(r'Streamed in ([2-9]|\d\d+) slabs', out) is not None
+            budgets += found is not None and budget
+        # equal points at 0 and one a hair away, the same at each length and at the doubles next to it; two points
+        for rows in ([['0.0'], ['0.0'], [repr(2.0 ** -20)], ['1']], [['3', '4'], ['0', '0']],
+                     [['0', '0'], ['0', '1'], ['1.0001', '1'], ['1', '-0.0001']]):
+            exact = {getLength(a, b) for a, b in itertools.combinations(rows, 2)}
+            # stod takes no subnormal number
+            for length in sorted(v for v in exact | {math.nextafter(v, w) for v in exact for w in (0, 9)} if v == 0 or v > 1e-300):
+                whole = 'between whole numbers' in compare(rows, WHOLE, ['--format', 'points', '--maxdim', '1', '--threshold', repr(length)], ('ties', False))
+                ties += whole
+                # three components and no loop, as only the equal points are joined
+                if length == 0.0 and not whole:
+                    problems.append('the threshold 0 went past the whole numbers')
+        # a budget pays for one sort buffer, of pairs (16.5 MiB), and 10 bytes an edge; one far too small takes the floor
+        rows = [[str(rng.randrange(256)) for _ in range(3)] for _ in range(60)]
+        limits = []
+        for memory in ('1', '20', '21'):
+            open(data, 'w').write(''.join(' '.join(r) + '\n' for r in rows))
+            out = run([WHOLE, data, '--format', 'points', '--maxdim', '1', '--memory', memory], work)
+            found = re.search(r'Streamed in \d+ slabs of at most (\d+) edges', out)
+            limits.append(int(found[1]) if found and 'between whole numbers' in out else -1)
+        fixed = 20 - 10 * limits[1] / 2 ** 20
+        if limits[0] != 500 or abs(limits[2] - limits[1] - 2 ** 20 / 10) > 1 or not 16.5 < fixed < 17.5:
+            problems.append(f'budgets of 1, 20 and 21 MiB gave slabs of {limits} edges')
+        # nothing to tell apart: doubles at once
+        if 'between whole numbers' in compare([['3', '4']] * 40, WHOLE, ['--format', 'points', '--maxdim', '1'], ('equal', False)):
+            problems.append('equal points were taken as whole numbers')
+        for case, dim in enumerate((16, 100, 784)):
+            # sparse pixels around a few pictures, on the fast build by its own rule
+            r = random.Random(case)
+            pictures = [[r.randrange(256) if r.random() < 0.2 else 0 for _ in range(dim)] for _ in range(6)]
+            rows = []
+            for _ in range(150):
+                a, b, t = r.choice(pictures), r.choice(pictures), r.random()
+                rows.append([f'{min(255, max(0, round(x * t + y * (1 - t) + r.gauss(0, 3)))) / 255:.7f}' for x, y in zip(a, b)])
+            for budget in (False, True):
+                if 'between whole numbers' not in compare(rows, FAST, ['--format', 'points', '--maxdim', '1'], (f'wide {dim}', budget)):
+                    problems.append(f'wide {dim}: not taken as whole numbers')
+    # each count is about half of what the seed gives
+    for name, count, least in (('of three or four points taken', ties, 3), ('taken as whole numbers', taken, 60), ('with edges never measured', partly, 60), ('in several slabs', several, 5), ('under a budget', budgets, 8)):
+        if count < least:
+            problems.append(f'only {count} clouds {name}')
+    for problem in problems[:5]:
+        print(problem)
+    return f'{cases + 6} clouds of whole numbers, {taken} taken, {len(problems)} failures'
 
 
 def octahedronInBox(m=8, coarse=4, shell=2):
@@ -803,6 +1127,12 @@ def main():
     cutoff = checkCutoff(rng)
     print(cutoff)
     failures += not cutoff.endswith(' 0 failures')
+    planes = checkPlanes(random.Random(65))
+    print(planes)
+    failures += not planes.endswith(' 0 failures')
+    wholes = checkWhole(random.Random(69))
+    print(wholes)
+    failures += not wholes.endswith(' 0 failures')
     far = checkFar()
     print(far)
     failures += not far.endswith(' 0 failures')
@@ -838,6 +1168,10 @@ def main():
             stars = bars(os.path.join(work, 'all_intervals'))
             run([STAR_ROWS, data] + options + extra, work)
             starRows = bars(os.path.join(work, 'all_intervals'))
+            run([PLANES, data] + options + extra, work)
+            planes = bars(os.path.join(work, 'all_intervals'))
+            run([FEW, data] + options + extra, work)
+            few = bars(os.path.join(work, 'all_intervals'))
             # the default build may take either path, so compare cycles from builds forced each way
             run([DENSE, data] + options + extra + cycles, work)
             dense = bars(os.path.join(work, 'all_intervals'))
@@ -862,6 +1196,9 @@ def main():
                 problem = f'general with stars and boundary differ: {sorted((stars - oracle).items())} vs {sorted((oracle - stars).items())}'
             elif starRows != oracle:
                 problem = f'general on rows and boundary differ: {sorted((starRows - oracle).items())} vs {sorted((oracle - starRows).items())}'
+            elif planes != oracle or few != oracle:
+                problem = f'class planes and boundary differ: {sorted((planes - oracle).items())} and {sorted((few - oracle).items())} ' \
+                          f'vs {sorted((oracle - planes).items())} and {sorted((oracle - few).items())}'
             elif dense != oracle:
                 problem = f'dense and boundary differ: {sorted((dense - oracle).items())} vs {sorted((oracle - dense).items())}'
             elif sparse != oracle:

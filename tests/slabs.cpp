@@ -31,10 +31,11 @@ static vector<pair<double, int64_t>> getExpected(const Distances &distances, dou
     return edges;
 }
 
-template <class Distances>
-static int check(const Distances &distances, double threshold, const string &name)
+// expected must hold the edges of distances up to the threshold
+template <class Record = pair<double, int64_t>, class Distances>
+static int check(const Distances &distances, double threshold, const string &name,
+                 const vector<pair<double, int64_t>> &expected)
 {
-    vector<pair<double, int64_t>> expected = getExpected(distances, threshold);
     EdgeHistogram histogram = Persistence::countEdges(distances, threshold);
     if (histogram.count != expected.size())
     {
@@ -45,12 +46,15 @@ static int check(const Distances &distances, double threshold, const string &nam
     {
         vector<pair<double, int64_t>> joined;
         size_t largest = 0;
-        Persistence::fillEdges(distances, threshold, histogram, cap, [&](vector<pair<double, int64_t>> &slab)
-                               {
-                                   largest = max(largest, slab.size());
-                                   joined.insert(joined.end(), slab.begin(), slab.end());
-                                   return true;
-                               });
+        Persistence::fillEdges<Record>(distances, threshold, histogram, cap, [&](auto &slab)
+                                       {
+                                           largest = max(largest, slab.size());
+                                           for (const Record &record : slab)
+                                           {
+                                               joined.push_back(Edge::unpack(record));
+                                           }
+                                           return true;
+                                       });
         bool same = joined.size() == expected.size();
         for (size_t k = 0; same && k < joined.size(); k++)
         {
@@ -63,6 +67,103 @@ static int check(const Distances &distances, double threshold, const string &nam
         }
     }
     return 0;
+}
+
+template <class Distances>
+static int check(const Distances &distances, double threshold, const string &name)
+{
+    return check(distances, threshold, name, getExpected(distances, threshold));
+}
+
+// edges of 8 bytes (math.md M64): the slabs of a float32 matrix against those of the same lengths as doubles, the order
+// of the words at the ends of both ranges, and the sort of a bucket of words
+static int checkPacked(mt19937_64 &random)
+{
+    int failures = 0;
+    const vector<float> lengths = {0.0f, -0.0f, 1.0f, nextafter(1.0f, 2.0f), 1.5f, numeric_limits<float>::denorm_min(), numeric_limits<float>::max()};
+    for (int round = 0; round < 120 && failures < 5; round++)
+    {
+        int n = 2 + static_cast<int>(random() % 14);
+        DistanceMatrix matrix(n);
+        string bytes;
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < i; j++)
+            {
+                // the largest float crowds every other length into one bucket, which the plan has to split
+                float length = random() % 2 ? lengths[random() % (round % 4 ? 6 : 7)] : static_cast<float>(random() % 1000) / 999;
+                matrix.set(i, j, length);
+                bytes.append(reinterpret_cast<const char *>(&length), sizeof(length));
+            }
+        }
+        istringstream file(bytes);
+        DistanceMatrix floats = DistanceMatrix::loadFromBinary(file);
+        double threshold = round % 3 ? numeric_limits<double>::max() : matrix.get(1, 0);
+        failures += check<uint64_t>(floats, threshold, "packed, round " + to_string(round), getExpected(matrix, threshold));
+    }
+    const vector<int> vertices = {0, 1, 2, 255, 256, 32767, 32768, 65534, 65535};
+    vector<pair<pair<double, int64_t>, uint64_t>> edges;
+    for (float length : lengths)
+    {
+        for (int v : vertices)
+        {
+            for (int u : vertices)
+            {
+                if (u < v)
+                {
+                    uint64_t record;
+                    Edge::pack(length, u, v, record);
+                    edges.push_back({{length, Edge::getIndex(u, v)}, record});
+                    if (Edge::unpack(record) != pair<double, int64_t>(length, Edge::getKey(u, v)))
+                    {
+                        failures++;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto &a : edges)
+    {
+        for (const auto &b : edges)
+        {
+            failures += (a.first < b.first) != (a.second < b.second);
+        }
+    }
+    vector<size_t> counts;
+    vector<uint64_t> spare;
+    for (int round = 0; round < 300; round++)
+    {
+        size_t size = random() % (round % 3 ? 3000 : 70);
+        // words of all sizes: far apart, a few apart, with one far from a crowd, and equal
+        int bits = static_cast<int>(random() % 64);
+        vector<uint64_t> bucket(size);
+        for (uint64_t &word : bucket)
+        {
+            word = random() >> bits;
+        }
+        if (round % 5 == 0 && size > 0)
+        {
+            bucket[0] = ~uint64_t(0);
+        }
+        vector<uint64_t> expected = bucket;
+        sort(expected.begin(), expected.end());
+        Persistence::sortBucket(bucket.data(), bucket.data() + size, counts, spare);
+        failures += bucket != expected;
+    }
+    // one length, more edges than the spare buffer takes: in order, then with two of them exchanged
+    vector<uint64_t> equal(Persistence::SORT_SPARE_EDGES + 5);
+    iota(equal.begin(), equal.end(), uint64_t(0x3f800000) << 32);
+    for (int round = 0; round < 2; round++)
+    {
+        vector<uint64_t> bucket = equal;
+        if (round == 1)
+        {
+            swap(bucket[7], bucket[equal.size() - 3]);
+        }
+        Persistence::sortBucket(bucket.data(), bucket.data() + bucket.size(), counts, spare);
+        failures += bucket != equal;
+    }
+    return failures;
 }
 
 // sortBucket against a plain sort on shuffled input: a spatial generator need not visit pairs in key order,
@@ -560,6 +661,115 @@ static int checkParse(mt19937_64 &random, int &lines)
     return failures;
 }
 
+// clouds of whole numbers: the squares, however they are gone through, against a plain sum; the lengths
+// and the radius, to the bit, against PointDistances; and every length in the range of its square
+static int checkWhole(mt19937_64 &random, int &found)
+{
+    int failures = 0;
+    int missing = 0;
+    // the last word an edge can be
+    uint64_t last = Edge::packSquare(numeric_limits<int32_t>::max(), 65534, 65535);
+    failures += last >> 32 != 0x7fffffff || (last >> 16 & 0xffff) != 65535 || (last & 0xffff) != 65534;
+    for (int round = 0; round < 300; round++)
+    {
+        int n = 2 + static_cast<int>(random() % 70);
+        int dimension = 1 + static_cast<int>(random() % 70);
+        int scale = random() % 2 ? 255 : 1;
+        int top = round % 5 == 0 ? 1 : 255;
+        double off = round % 3 == 0 ? 0.0 : 0x1p-12;
+        uniform_real_distribution<double> away(-off, off);
+        vector<Point> points;
+        for (int i = 0; i < n; i++)
+        {
+            vector<double> coords;
+            for (int k = 0; k < dimension; k++)
+            {
+                coords.push_back((static_cast<double>(random() % (top + 1)) + away(random)) / scale);
+            }
+            points.emplace_back(coords);
+        }
+        auto whole = WholeDistances::find(points);
+        if (!whole)
+        {
+            // a residual can round past the bound
+            continue;
+        }
+        found++;
+        PointDistances distances(points);
+        vector<double> buffer;
+        bool same = whole->size() == n;
+        double greatest = 0.0;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            whole->forEachRow([&](int i, const int32_t *row)
+                              {
+                                  const double *lengths = distances.getRow(i, buffer);
+                                  for (int j = 0; j < i; j++)
+                                  {
+                                      int64_t square = 0;
+                                      for (int k = 0; k < dimension; k++)
+                                      {
+                                          int64_t a = llround(points[i].coords[k] * scale);
+                                          int64_t b = llround(points[j].coords[k] * scale);
+                                          square += (a - b) * (a - b);
+                                      }
+                                      auto [least, most] = whole->getRange(row[j]);
+                                      same = same && square == row[j] && least <= lengths[j] && lengths[j] <= most;
+                                      greatest = max(greatest, lengths[j]);
+                                  }
+                              });
+            // the second pass reads the kept ones
+            if (pass == 0)
+            {
+                whole->keepSquares();
+            }
+        }
+        vector<pair<int, int>> pairs;
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = 0; j < i; j++)
+            {
+                pairs.emplace_back(random() % 2 ? pair(i, j) : pair(j, i));
+            }
+        }
+        vector<double> lengths(pairs.size());
+        whole->getLengths(pairs.data(), pairs.size(), lengths.data());
+        for (size_t k = 0; k < pairs.size(); k++)
+        {
+            auto [i, j] = pairs[k];
+            same = same && lengths[k] == distances.getRow(max(i, j), buffer)[min(i, j)];
+        }
+        optional<double> radius = whole->getRadius();
+        // a cloud with many ties is left to doubles
+        missing += !radius;
+        same = same && (!radius || *radius == distances.getRadius()) && whole->getGreatest() >= greatest;
+        if (!same)
+        {
+            cout << "whole numbers, round " << round << ": differ from the lengths in double" << endl;
+            failures++;
+        }
+    }
+    failures += missing > 30;
+    // one coordinate of the last point is no whole number
+    vector<Point> points(40, Point(vector<double>(20, 3.0)));
+    points.back().coords.back() = 0.1234567;
+    failures += WholeDistances::find(points).has_value();
+    // every square is zero and every length is not: the ranges tell nothing apart, and doubles are left to it
+    for (int i = 0; i < 40; i++)
+    {
+        points[i] = Point(vector<double>{i * 0x1p-25});
+    }
+    auto blurred = WholeDistances::find(points);
+    vector<Point> many;
+    for (int i = 0; i < 400; i++)
+    {
+        many.emplace_back(vector<double>{i * 0x1p-25});
+    }
+    auto wide = WholeDistances::find(many);
+    failures += !blurred || !wide || wide->getRadius().has_value();
+    return failures;
+}
+
 int main()
 {
     mt19937_64 random(1);
@@ -592,6 +802,7 @@ int main()
         failures += check(PointDistances(points), threshold, "points, round " + to_string(round));
         cases += 2;
     }
+    int packed = checkPacked(random);
     int sorts = checkSortBucket(random);
     int grids = checkGrid(random);
     int fired = 0;
@@ -601,12 +812,15 @@ int main()
     int parses = checkParse(random, lines);
     int converged = 0;
     int radii = checkRadius(random, converged);
+    int found = 0;
+    int wholes = checkWhole(random, found);
     cout << cases << " slab cases, " << failures << " failures; 200 shuffled buckets, " << sorts
-         << " failures; 300 grids, " << grids << " failures; 300 cutoffs (" << fired << " below the threshold), "
+         << " failures; 120 packed matrices and 300 buckets, " << packed << " failures; 300 grids, " << grids << " failures; 300 cutoffs (" << fired << " below the threshold), "
          << cutoffs << " failures; 206 orders by length, " << precedes << " failures; " << lines << " lines parsed, "
-         << parses << " failures; 310 radii (" << converged << " by landmarks), " << radii << " failures" << endl;
+         << parses << " failures; 310 radii (" << converged << " by landmarks), " << radii << " failures; " << found
+         << " clouds of whole numbers, " << wholes << " failures" << endl;
     // a certificate that never fires tests nothing
     // a landmark search that never converges tests only the fallback
-    failures += sorts + grids + cutoffs + precedes + parses + radii + (fired < 100) + (converged < 250);
+    failures += packed + sorts + grids + cutoffs + precedes + parses + radii + wholes + (found < 200) + (fired < 100) + (converged < 250);
     return failures ? 1 : 0;
 }
