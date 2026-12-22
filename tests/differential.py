@@ -17,7 +17,7 @@ if os.name == 'nt':
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 parser = argparse.ArgumentParser(description='every path of the engine against the boundary reduction')
-parser.add_argument('cases', nargs='?', type=int, default=200)
+parser.add_argument('cases', nargs='?', type=int, default=500)
 parser.add_argument('seed', nargs='?', type=int, default=1)
 parser.add_argument('--bin', default=os.path.join(ROOT, 'build', 'bin'))
 parser.add_argument('--ripser', help='a Ripser that prints its values whole, as bench/build.py makes it')
@@ -48,6 +48,10 @@ RANKS = program('ph_cli_check_ranks')
 # the fast build, for the certified end of the h1 pass on cells of the default size
 FAST = program('ph_cli')
 RIPSER = os.path.abspath(ARGS.ripser) if ARGS.ripser else ''
+if os.name == 'nt' and RIPSER and not RIPSER.endswith('.exe'):
+    RIPSER += '.exe'
+if RIPSER and not os.path.isfile(RIPSER):
+    parser.error(f'no program {RIPSER}')
 # how many programs run at once, whichever checks start them
 PROGRAMS = threading.Semaphore(ARGS.jobs)
 # temporary folders beside the programs, not on the system drive
@@ -220,7 +224,7 @@ def checkBinary(rng):
                                                        struct.unpack('<f', struct.pack('<f', e))[0] if e != math.inf else e): c
                                                       for (d, b, e), c in found.items()})
         cases += 1
-        if os.path.exists(RIPSER) and float32(bars(os.path.join(work, 'all_intervals'))) != float32(
+        if RIPSER and float32(bars(os.path.join(work, 'all_intervals'))) != float32(
                 ripserBars(run([RIPSER, '--format', 'binary', '--dim', '1', data], work), 1)):
             problems.append('a 0x1a byte: ripser and this engine differ')
         # an empty file is one vertex, as for ripser and redzed
@@ -1186,22 +1190,23 @@ def runCase(case):
             problem = f'sparse and boundary differ: {sorted((sparse - oracle).items())} vs {sorted((oracle - sparse).items())}'
         elif denseCycles != sparseCycles:
             problem = f'dense and sparse cycles differ:\n{denseCycles}---\n{sparseCycles}'
-        elif kind == 'distance' and not weights and os.path.exists(RIPSER) and '--threshold' not in options:
-            # ripser prints six significant digits, so only integer distances compare exactly
-            checkedRipser = 1
-            ripser = ripserBars(run([RIPSER, '--format', 'lower-distance', '--dim', str(maxDim), data], work), maxDim)
-            if ripser != fast:
-                problem = f'ripser differs: {sorted((ripser - fast).items())} vs {sorted((fast - ripser).items())}'
-            # the same matrix in the binary layout both read: integers are exact in float32
+        elif kind == 'distance' and not weights and '--threshold' not in options:
+            # the same matrix in the binary layout: integers are exact in float32
             values = [float(x) for x in re.split(r'[\s,]+', text) if x]
             writeBinary(os.path.join(work, 'input.bin'), values)
             run([OURS, os.path.join(work, 'input.bin'), '--format', 'binary', '--maxdim', str(maxDim)] + memory, work)
-            if not problem and bars(os.path.join(work, 'all_intervals')) != fast:
+            if bars(os.path.join(work, 'all_intervals')) != fast:
                 problem = 'binary and text input differ'
-            ripserBinary = ripserBars(run([RIPSER, '--format', 'binary', '--dim', str(maxDim),
-                                           os.path.join(work, 'input.bin')], work), maxDim)
-            if not problem and ripserBinary != fast:
-                problem = f'ripser on the binary file differs: {sorted((ripserBinary - fast).items())}'
+            if RIPSER:
+                # ripser prints six significant digits, so only integer distances compare exactly
+                checkedRipser = 1
+                ripser = ripserBars(run([RIPSER, '--format', 'lower-distance', '--dim', str(maxDim), data], work), maxDim)
+                if ripser != fast:
+                    problem = f'ripser differs: {sorted((ripser - fast).items())} vs {sorted((fast - ripser).items())}'
+                ripserBinary = ripserBars(run([RIPSER, '--format', 'binary', '--dim', str(maxDim),
+                                               os.path.join(work, 'input.bin')], work), maxDim)
+                if not problem and ripserBinary != fast:
+                    problem = f'ripser on the binary file differs: {sorted((ripserBinary - fast).items())}'
     if problem:
         problem = f'seed {ARGS.seed}, case {case}: {" ".join(options + extra + memory)}\n{text}{weights or ""}\n{problem}\n'
     return problem, ended, checkedRipser

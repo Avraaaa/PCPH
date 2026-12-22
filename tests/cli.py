@@ -20,7 +20,7 @@ failures = []
 
 
 def run(text, *options, name='input.txt', weights=None):
-    """exit code, output, and the bars of positive length, or None if no file was written"""
+    """exit code, output, the bars of positive length, or None if no file was written, and every file by name"""
     with tempfile.TemporaryDirectory() as work:
         open(os.path.join(work, name), 'wb').write(text if isinstance(text, bytes) else text.encode())
         if weights is not None:
@@ -31,7 +31,8 @@ def run(text, *options, name='input.txt', weights=None):
         if os.path.exists(path):
             found = sorted((int(d), float(b), float(e)) for d, b, e in
                            re.findall(r'H(\d+) : \((\S+), (\S+)\)', open(path).read()) if float(b) < float(e))
-        return result.returncode, result.stdout, found, sorted(os.listdir(work))
+        files = {entry: open(os.path.join(work, entry), errors='replace').read() for entry in os.listdir(work)}
+        return result.returncode, result.stdout, found, files
 
 
 def check(name, passed, detail=''):
@@ -41,10 +42,12 @@ def check(name, passed, detail=''):
 
 
 def expect(name, bars, text, *options, **more):
-    code, out, found, _ = run(text, *options, **more)
+    """the files written, once the program has succeeded with these bars"""
+    code, out, found, files = run(text, *options, **more)
     same = found is not None and len(found) == len(bars) and all(
         a[0] == b[0] and a[1] == b[1] and math.isclose(a[2], b[2], rel_tol=1e-6) for a, b in zip(found, sorted(bars)))
     check(name, code == 0 and same, f'exit {code}, {found}\n{out}')
+    return files
 
 
 def refuse(name, message, text, *options, **more):
@@ -76,11 +79,16 @@ for engine in ([], ['--engine', 'boundary']):
     expect(f'octahedron {label}', [(0, 0, R)] * 5 + [(0, 0, INF), (2, R, 2)], octahedron, '--maxdim', '3', *engine)
 expect('memory budget', square, SQUARE, '--memory', '1')
 
-code, out, found, files = run(SQUARE, '--cycles')
-check('output files', {'all_intervals', 'useful_intervals', 'betti_numbers', 'timings', 'cycles'} <= set(files), files)
-code, out, found, files = run(SQUARE, weights='0\n0\n0\n0\n')
-code, out, weighted, _ = run(SQUARE, '--weights', 'weights', weights='0\n0\n0\n0\n')
-check('zero weights change nothing', code == 0 and weighted == found, f'{weighted}\n{out}')
+files = expect('cycles', square, SQUARE, '--cycles')
+check('output files', {'all_intervals', 'useful_intervals', 'betti_numbers', 'timings', 'cycles'} <= set(files), set(files))
+sides = {frozenset(edge.split('-')) for edge in files.get('cycles', '').partition('| edges:')[2].split()}
+check('the cycle of the square', sides == {frozenset(side) for side in ('01', '12', '23', '03')}, files.get('cycles'))
+expect('zero weights change nothing', square, SQUARE, '--weights', 'weights', weights='0\n0\n0\n0\n')
+# births at 2w, and an edge at d + w(u) + w(v) but not before its ends: here 1 + 0 + 2 = 3 is raised to 4
+expect('weights', [(0, 0, INF)], '0\n1\n', '--weights', 'weights', weights='0\n2\n')
+expect('small weights', [(0, 0, INF), (0, 1, 1.5)], '0\n1\n', '--weights', 'weights', weights='0\n0.5\n')
+# a square of edges whose diagonals are not listed is never filled
+expect('an open graph', [(0, 0, 1)] * 3 + [(0, 0, INF), (1, 1, INF)], '0 1 1\n1 2 1\n2 3 1\n0 3 1\n', '--format', 'edges')
 
 refuse('no such option', 'invalid option', SQUARE, '--nonsense', '1')
 refuse('a missing value', 'missing option value', SQUARE, '--maxdim')

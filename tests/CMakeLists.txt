@@ -54,8 +54,9 @@ add_checked(ph_cli_check_dense ${ENGINE} HOMOLOGY_FORCE_DENSE HOMOLOGY_NO_ACTIVE
 add_checked(test_slabs slabs.cpp)
 add_test(NAME slabs COMMAND test_slabs)
 
+find_package(Threads REQUIRED)
 add_executable(test_library library.cpp)
-target_link_libraries(test_library PRIVATE pcph)
+target_link_libraries(test_library PRIVATE pcph Threads::Threads)
 if(PCPH_STATIC)
     target_link_options(test_library PRIVATE -static)
 endif()

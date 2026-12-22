@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -58,7 +59,7 @@ static void refuse(const string &name, Call call)
     check(name, false);
 }
 
-// every simplex up to maxDim + 1 in filtration order, reduced column by column
+// every simplex up to maxDim + 1 in filtration order, reduced column by column; a pair at infinity is no edge
 static Bars reducePlainly(int n, const vector<double> &lower, int maxDim, double threshold)
 {
     vector<tuple<double, int, vector<int>>> simplices;
@@ -87,7 +88,7 @@ static Bars reducePlainly(int n, const vector<double> &lower, int maxDim, double
                 }
             }
         }
-        if (value <= threshold)
+        if (value <= threshold && value < INFINITE)
         {
             simplices.emplace_back(value, static_cast<int>(vertices.size()) - 1, vertices);
         }
@@ -177,7 +178,20 @@ int main()
     check("a pair listed twice", getBars(pcph::fromEdges(2, {{0, 1, 3}, {1, 0, 2}})) ==
                                      Bars({{0, 0, 2}, {0, 0, INFINITE}}));
 
+    check("a small scale", getBars(pcph::fromPoints({{0}, {1e-150}})) == Bars({{0, 0, 1e-150}, {0, 0, INFINITE}}));
+    check("a large scale", getBars(pcph::fromPoints({{0}, {1e150}})) == Bars({{0, 0, 1e150}, {0, 0, INFINITE}}));
+
     const double nan = numeric_limits<double>::quiet_NaN();
+    for (int maxDim : {0, 1, 2})
+    {
+        refuse<invalid_argument>("a squared length past the largest double", [&]
+                          {
+                              pcph::Options wide;
+                              wide.max_dim = maxDim;
+                              pcph::fromPoints({{0}, {1e200}}, wide);
+                          });
+    }
+    refuse<length_error>("too many vertices", [] { pcph::fromEdges(numeric_limits<int>::max(), {}); });
     refuse<invalid_argument>("no points", [] { pcph::fromPoints({}); });
     refuse<invalid_argument>("points without coordinates", [] { pcph::fromPoints({{}, {}}); });
     refuse<invalid_argument>("rows of two sizes", [] { pcph::fromPoints({{0, 0}, {1}}); });
@@ -240,7 +254,78 @@ int main()
         Bars expected = reducePlainly(n, distances, options.max_dim, options.threshold.value_or(INFINITE));
         check("matrix, seed " + to_string(seed), getBars(pcph::fromDistances(distances, options)) == expected);
         check("graph, seed " + to_string(seed), getBars(pcph::fromEdges(n, edges, options)) == expected);
+
+        // the same graph with about a third of its pairs never joined
+        vector<pcph::Edge> some;
+        vector<double> joined = distances;
+        for (size_t k = 0; k < edges.size(); k++)
+        {
+            if (random() % 3)
+            {
+                some.push_back(edges[k]);
+            }
+            else
+            {
+                joined[k] = INFINITE;
+            }
+        }
+        expected = reducePlainly(n, joined, options.max_dim, options.threshold.value_or(INFINITE));
+        check("sparse graph, seed " + to_string(seed), getBars(pcph::fromEdges(n, some, options)) == expected);
+
+        // points on a small grid of whole numbers, whose squared lengths are exact
+        int d = 1 + static_cast<int>(random() % 3);
+        vector<vector<double>> points(n, vector<double>(d));
+        for (vector<double> &point : points)
+        {
+            for (double &coordinate : point)
+            {
+                coordinate = static_cast<double>(random() % 4);
+            }
+        }
+        vector<double> lengths;
+        for (int j = 1; j < n; j++)
+        {
+            for (int i = 0; i < j; i++)
+            {
+                double sum = 0.0;
+                for (int k = 0; k < d; k++)
+                {
+                    sum += (points[i][k] - points[j][k]) * (points[i][k] - points[j][k]);
+                }
+                lengths.push_back(sqrt(sum));
+            }
+        }
+        expected = reducePlainly(n, lengths, options.max_dim, options.threshold.value_or(INFINITE));
+        check("points, seed " + to_string(seed), getBars(pcph::fromPoints(points, options)) == expected);
     }
+
+    // several calls at once
+    vector<vector<double>> cloud;
+    mt19937 random(1);
+    for (int i = 0; i < 200; i++)
+    {
+        cloud.push_back({static_cast<double>(random() % 1000), static_cast<double>(random() % 1000)});
+    }
+    const Bars alone = getBars(pcph::fromPoints(cloud));
+    vector<char> equal(4, 0);
+    vector<thread> threads;
+    for (size_t t = 0; t < equal.size(); t++)
+    {
+        threads.emplace_back([&, t]
+                             {
+                                 bool good = true;
+                                 for (int k = 0; k < 20; k++)
+                                 {
+                                     good = good && getBars(pcph::fromPoints(cloud)) == alone;
+                                 }
+                                 equal[t] = good;
+                             });
+    }
+    for (thread &worker : threads)
+    {
+        worker.join();
+    }
+    check("calls from several threads", equal == vector<char>(equal.size(), 1));
     cout << "library: " << failures << " failures" << endl;
     return failures ? 1 : 0;
 }
