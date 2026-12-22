@@ -168,6 +168,12 @@ public:
                  static_cast<uint64_t>(v) << 16 | static_cast<uint64_t>(u);
     }
 
+    // the square of whole numbers in place of the length (WholeDistances)
+    static uint64_t packSquare(int32_t square, int u, int v)
+    {
+        return static_cast<uint64_t>(square) << 32 | static_cast<uint64_t>(v) << 16 | static_cast<uint64_t>(u);
+    }
+
     static const pair<double, int64_t> &unpack(const pair<double, int64_t> &record)
     {
         return record;
@@ -817,6 +823,442 @@ private:
             {
                 row[j] = addSquare(row[j], values[j] - own);
             }
+        }
+    }
+};
+
+// whole numbers over a small scale, as pixels are (k / 255, printed with a few decimals): their exact squares cost a
+// fraction of a length in double and bound it from both sides (math.md M69 to M73)
+class WholeDistances
+{
+public:
+    // none: weights always go through the matrix
+    vector<double> births;
+
+    // nothing if some coordinate is not such a number; the points must outlive the object
+    static optional<WholeDistances> find(const vector<Point> &points)
+    {
+        // the value that no scale before fitted
+        double odd = 0.0;
+        for (int scale : {1, 255})
+        {
+            WholeDistances distances(points, scale);
+            if (distances.read(odd))
+            {
+                return distances;
+            }
+        }
+        return nullopt;
+    }
+
+    int size() const
+    {
+        return n;
+    }
+
+    // with the rows one pass holds
+    size_t getBytes() const
+    {
+        return values.capacity() * sizeof(int16_t) + norms.capacity() * sizeof(int32_t) +
+               triangle.capacity() * sizeof(int32_t) + static_cast<size_t>(ROWS) * (n + 1) * sizeof(int32_t);
+    }
+
+    static const float *getFloats(int)
+    {
+        return nullptr;
+    }
+
+    // the squares of all pairs, kept until dropSquares
+    void keepSquares()
+    {
+        triangle.reserve(static_cast<size_t>(n) * (n - 1) / 2);
+        forEachRow([&](int i, const int32_t *row)
+                   {
+                       triangle.insert(triangle.end(), row, row + i);
+                   });
+    }
+
+    void dropSquares()
+    {
+        vector<int32_t>().swap(triangle);
+    }
+
+    void release()
+    {
+        dropSquares();
+        vector<int16_t>().swap(values);
+    }
+
+    // calls visit(i, row) for every i in order, where row[j] is the square of the pair ij for j < i
+    template <class Visit>
+    void forEachRow(Visit visit) const
+    {
+        if (!triangle.empty())
+        {
+            const int32_t *row = triangle.data();
+            for (int i = 0; i < n; i++)
+            {
+                visit(i, row);
+                row += i;
+            }
+            return;
+        }
+        // a few rows at once against tiles of the others, so that both stay in cache
+        vector<int32_t> rows(static_cast<size_t>(ROWS) * (n + 1));
+        int tile = max(2, static_cast<int>(TILE_BYTES / (stride * sizeof(int16_t))) & ~1);
+        for (int first = 0; first < n; first += ROWS)
+        {
+            int last = min(first + ROWS, n);
+            for (int from = 0; from < last; from += tile)
+            {
+                int to = min(from + tile, last);
+                for (int i = first; i < last; i += 4)
+                {
+                    // the pairs above the diagonal are computed too and not read
+                    for (int j = from; j < to; j += 2)
+                    {
+                        multiply(i, j, &rows[static_cast<size_t>(i - first) * (n + 1) + j]);
+                    }
+                }
+            }
+            for (int i = first; i < last; i++)
+            {
+                int32_t *row = &rows[static_cast<size_t>(i - first) * (n + 1)];
+                for (int j = 0; j < i; j++)
+                {
+                    row[j] = norms[i] + norms[j] - 2 * row[j];
+                }
+                visit(i, row);
+            }
+        }
+    }
+
+    // the least and the greatest length a pair of this square can have; neither decreases with the square (M71)
+    pair<double, double> getRange(int32_t square) const
+    {
+        double centre = sqrt(static_cast<double>(square)) * inverse;
+        return {max(0.0, centre - slack), centre + slack};
+    }
+
+    // the lengths of the pairs as the engine computes them, to the bit
+    void getLengths(const pair<int, int> *pairs, size_t count, double *lengths) const
+    {
+        size_t k = 0;
+        for (; k + 8 <= count; k += 8)
+        {
+            sumSquares<8>(pairs + k, lengths + k);
+        }
+        for (; k < count; k++)
+        {
+            sumSquares<1>(pairs + k, lengths + k);
+        }
+    }
+
+    // whether the ranges are narrow beside a part of the greatest length: else they tell too little apart, as they do
+    // where all points are equal
+    bool isSharp(size_t parts) const
+    {
+        double greatest = getGreatest() - slack;
+        return greatest > 0.0 && 2.0 * slack * static_cast<double>(parts) <= greatest;
+    }
+
+    // about how many pairs are at most as long as the threshold, and how many of them one of parts equal ranges of
+    // lengths holds at most, from a few rows
+    pair<size_t, size_t> guessEdges(double threshold, size_t parts) const
+    {
+        double scale = static_cast<double>(parts) / min(threshold, getGreatest());
+        // a threshold of zero leaves one range
+        scale = isfinite(scale) ? scale : 0.0;
+        vector<size_t> sizes(parts, 0);
+        int step = max(1, n / SAMPLES);
+        size_t rows = 0;
+        for (int i = 0; i < n; i += step)
+        {
+            rows++;
+            for (int j = 0; j < n; j++)
+            {
+                double least = getRange(getSquare(i, j)).first;
+                if (j != i && least <= threshold)
+                {
+                    sizes[static_cast<size_t>(min(least * scale, static_cast<double>(parts - 1)))]++;
+                }
+            }
+        }
+        auto toPairs = [&](size_t held)
+        {
+            return static_cast<size_t>(static_cast<double>(held) / static_cast<double>(rows) * n / 2.0);
+        };
+        return {toPairs(accumulate(sizes.begin(), sizes.end(), size_t(0))), toPairs(*max_element(sizes.begin(), sizes.end()))};
+    }
+
+    // no pair is longer: no distance passes twice the greatest from the first point, so no square four times its own
+    double getGreatest() const
+    {
+        int64_t largest = 0;
+        for (int i = 1; i < n; i++)
+        {
+            largest = max<int64_t>(largest, getSquare(0, i));
+        }
+        return getRange(static_cast<int32_t>(min<int64_t>(4 * largest, numeric_limits<int32_t>::max()))).second;
+    }
+
+    // the enclosing radius, to the bit: the greatest square of a row bounds its greatest length from below, so few
+    // rows can hold the radius, and few pairs of a row its greatest length (M72); nothing if the ranges are too wide for
+    // that, as doubles are then the shorter way
+    optional<double> getRadius() const
+    {
+        if (n < 2)
+        {
+            return 0.0;
+        }
+        vector<int32_t> largest(n, 0);
+        forEachRow([&](int i, const int32_t *row)
+                   {
+                       int32_t own = 0;
+                       for (int j = 0; j < i; j++)
+                       {
+                           own = max(own, row[j]);
+                           largest[j] = max(largest[j], row[j]);
+                       }
+                       largest[i] = max(largest[i], own);
+                   });
+        vector<int> order(n);
+        iota(order.begin(), order.end(), 0);
+        sort(order.begin(), order.end(), [&](int a, int b)
+             {
+                 return largest[a] < largest[b];
+             });
+        double best = numeric_limits<double>::infinity();
+        size_t left = static_cast<size_t>(n) * n / 16 + 16 * static_cast<size_t>(n);
+        // a row of squares computed again costs about an eighth of one in double
+        size_t row = triangle.empty() ? n / 8 : 0;
+        vector<pair<int, int>> pairs;
+        vector<double> lengths;
+        for (int i : order)
+        {
+            double least = getRange(largest[i]).first;
+            if (least >= best)
+            {
+                break;
+            }
+            pairs.clear();
+            for (int j = 0; j < n; j++)
+            {
+                if (j != i && getRange(findSquare(i, j)).second >= least)
+                {
+                    pairs.emplace_back(i, j);
+                }
+            }
+            if (pairs.size() + row > left)
+            {
+                return nullopt;
+            }
+            left -= pairs.size() + row;
+            lengths.resize(pairs.size());
+            getLengths(pairs.data(), pairs.size(), lengths.data());
+            best = min(best, *max_element(lengths.begin(), lengths.end()));
+        }
+        return best;
+    }
+
+private:
+    static constexpr int ROWS = 16;
+    static constexpr int SAMPLES = 32;
+    static constexpr size_t TILE_BYTES = 1 << 17;
+    const vector<Point> *points;
+    int n;
+    size_t dimension;
+    size_t stride;
+    int scale;
+    double inverse;
+    // half the width of a range (M71)
+    double slack = 0.0;
+    vector<int16_t> values;
+    vector<int32_t> norms;
+    vector<int32_t> triangle;
+
+    WholeDistances(const vector<Point> &points, int scale)
+    {
+        this->points = &points;
+        this->scale = scale;
+        n = static_cast<int>(points.size());
+        dimension = points.empty() ? 0 : points.front().coords.size();
+        stride = (dimension + 15) / 16 * 16;
+        inverse = 1.0 / scale;
+    }
+
+    // the whole numbers and the slack; false if a coordinate is too far from a whole number over the scale
+    bool read(double &odd)
+    {
+        double error = 0.0;
+        int largest = 0;
+        auto check = [&](double value, int16_t &whole)
+        {
+            // the bounds keep every square, sum and difference of the engine normal and finite (M70)
+            if (value != 0.0 && !(fabs(value) >= 0x1p-458 && fabs(value) * scale <= 32767.0))
+            {
+                return false;
+            }
+            double nearest = nearbyint(value * scale);
+            whole = static_cast<int16_t>(nearest);
+            largest = max(largest, abs(static_cast<int>(whole)));
+            error = max(error, fabs(fma(static_cast<double>(scale), value, -nearest)));
+            return error <= MAX_ERROR;
+        };
+        int16_t unused;
+        if (!check(odd, unused))
+        {
+            return false;
+        }
+        // three points tell most clouds apart before anything is allocated
+        for (int i : {0, n / 2, n - 1})
+        {
+            for (double value : (*points)[i].coords)
+            {
+                if (!check(value, unused))
+                {
+                    odd = value;
+                    return false;
+                }
+            }
+        }
+        values.assign(static_cast<size_t>(n) * stride, 0);
+        norms.assign(n, 0);
+        for (int i = 0; i < n; i++)
+        {
+            const vector<double> &coords = (*points)[i].coords;
+            if (coords.size() != dimension)
+            {
+                return false;
+            }
+            for (size_t k = 0; k < dimension; k++)
+            {
+                if (!check(coords[k], values[i * stride + k]))
+                {
+                    odd = coords[k];
+                    return false;
+                }
+            }
+        }
+        // every square, product and sum of them stays below 2^31, and the dimension below 2^29 (M70)
+        largest = max(largest, 1);
+        if (4.0 * largest * largest * static_cast<double>(dimension) >= 0x1p31)
+        {
+            return false;
+        }
+        for (int i = 0; i < n; i++)
+        {
+            for (size_t k = 0; k < stride; k++)
+            {
+                int value = values[i * stride + k];
+                norms[i] += value * value;
+            }
+        }
+        setSlack(error, largest);
+        return true;
+    }
+
+    static constexpr double MAX_ERROR = 0x1p-12;
+
+    // (1) of M71, every step rounded up; none for whole numbers themselves, whose lengths are the rounded roots
+    void setSlack(double error, int largest)
+    {
+        if (scale == 1 && error == 0.0)
+        {
+            return;
+        }
+        auto up = [](double value)
+        {
+            return nextafter(value, numeric_limits<double>::infinity());
+        };
+        double unit = 0x1p-53;
+        double root = up(sqrt(static_cast<double>(dimension)));
+        double residual = error == 0.0 ? 0.0 : up(up(error) / scale);
+        double rounds = static_cast<double>((dimension + 5) / 2);
+        double farthest = up(up(2.0 * largest * root) / scale);
+        double moved = up(up(2.0 * root) * residual);
+        double rounded = up((rounds + 17.0 / 8.0) * unit * farthest);
+        slack = up(up(moved + rounded) / (1.0 - rounds * unit));
+    }
+
+    // from the kept ones if there are any
+    int32_t findSquare(int i, int j) const
+    {
+        if (triangle.empty())
+        {
+            return getSquare(i, j);
+        }
+        size_t later = max(i, j);
+        return triangle[later * (later - 1) / 2 + min(i, j)];
+    }
+
+    int32_t getSquare(int i, int j) const
+    {
+        const int16_t *a = &values[i * stride];
+        const int16_t *b = &values[j * stride];
+        int32_t product = 0;
+        for (size_t k = 0; k < stride; k++)
+        {
+            product += a[k] * b[k];
+        }
+        return norms[i] + norms[j] - 2 * product;
+    }
+
+    // the products of the rows i to i + 3 with j and j + 1, rows past the last read as the last; out is where that of i
+    // and j goes, and each next row n + 1 further
+    void multiply(int i, int j, int32_t *out) const
+    {
+        const int16_t *a = &values[i * stride];
+        const int16_t *b = &values[min(i + 1, n - 1) * stride];
+        const int16_t *c = &values[min(i + 2, n - 1) * stride];
+        const int16_t *d = &values[min(i + 3, n - 1) * stride];
+        const int16_t *x = &values[j * stride];
+        const int16_t *y = &values[min(j + 1, n - 1) * stride];
+        int32_t ax = 0, ay = 0, bx = 0, by = 0, cx = 0, cy = 0, dx = 0, dy = 0;
+        for (size_t k = 0; k < stride; k++)
+        {
+            ax += a[k] * x[k];
+            ay += a[k] * y[k];
+            bx += b[k] * x[k];
+            by += b[k] * y[k];
+            cx += c[k] * x[k];
+            cy += c[k] * y[k];
+            dx += d[k] * x[k];
+            dy += d[k] * y[k];
+        }
+        size_t row = n + 1;
+        out[0] = ax;
+        out[1] = ay;
+        out[row] = bx;
+        out[row + 1] = by;
+        out[2 * row] = cx;
+        out[2 * row + 1] = cy;
+        out[3 * row] = dx;
+        out[3 * row + 1] = dy;
+    }
+
+    // side by side, as the additions of one pair wait for each other; axis after axis, as PointDistances does
+    template <size_t Count>
+    void sumSquares(const pair<int, int> *pairs, double *lengths) const
+    {
+        array<const double *, Count> from;
+        array<const double *, Count> to;
+        array<double, Count> sums = {};
+        for (size_t p = 0; p < Count; p++)
+        {
+            from[p] = (*points)[pairs[p].first].coords.data();
+            to[p] = (*points)[pairs[p].second].coords.data();
+        }
+        for (size_t k = 0; k < dimension; k++)
+        {
+            for (size_t p = 0; p < Count; p++)
+            {
+                sums[p] = PointDistances::addSquare(sums[p], from[p][k] - to[p][k]);
+            }
+        }
+        for (size_t p = 0; p < Count; p++)
+        {
+            lengths[p] = sqrt(sums[p]);
         }
     }
 };
@@ -2495,6 +2937,9 @@ public:
     // a bucket of more edges is sorted in place, so the sort's spare buffer never holds more, and its counts
     // never more than one per 16 edges, plus one
     static constexpr size_t SORT_SPARE_EDGES = size_t(1) << 20;
+    static constexpr size_t COARSE_BUCKETS = 2048;
+    // the cells of a table over the squares of whole numbers
+    static constexpr int32_t SQUARE_CELLS = 1 << 16;
 
     // the edges in filtration order, handed to consume one slab at a time until it returns false; each slab is
     // regenerated by one pass over the pairs, so a slab limit below the edge count trades passes for memory, and
@@ -2699,6 +3144,188 @@ public:
         forEachPair(distances, &grid, lowest, highest, buffer, visit);
     }
 
+    // the bucket of every square of whole numbers, by cells of equal width: that of all lengths a pair in the cell can
+    // have, or that they are all past the threshold, or neither (math.md M73)
+    class SquareBuckets
+    {
+    public:
+        // above every bucket
+        static constexpr uint16_t PAST = numeric_limits<uint16_t>::max() - 1;
+        static constexpr uint16_t DOUBTFUL = numeric_limits<uint16_t>::max();
+
+        SquareBuckets(const WholeDistances &distances, double threshold, double scale)
+            : distances(distances)
+        {
+            this->threshold = threshold;
+            this->scale = scale;
+            // the squares up to the first that is surely past the threshold
+            int64_t low = 0;
+            int64_t high = numeric_limits<int32_t>::max();
+            while (low < high)
+            {
+                int64_t middle = low + (high - low) / 2;
+                if (distances.getRange(static_cast<int32_t>(middle)).first > threshold)
+                {
+                    high = middle;
+                }
+                else
+                {
+                    low = middle + 1;
+                }
+            }
+            while ((low >> shift) >= SQUARE_CELLS)
+            {
+                shift++;
+            }
+            cells.assign(SQUARE_CELLS + 1, PAST);
+            open.reserve(distances.size());
+            lengths.reserve(distances.size());
+            for (int64_t cell = 0; cell <= (low >> shift); cell++)
+            {
+                uint16_t first = classify(static_cast<int32_t>(cell << shift));
+                uint16_t last = classify(static_cast<int32_t>(min<int64_t>(((cell + 1) << shift) - 1, numeric_limits<int32_t>::max())));
+                cells[cell] = first == last ? first : DOUBTFUL;
+            }
+        }
+
+        // calls visit(bucket, j) for every pair ij of the row at most as long as the threshold; the few whose bucket
+        // the range leaves open are measured
+        template <class Visit>
+        void forEachPair(int i, const int32_t *row, Visit visit)
+        {
+            open.clear();
+            for (int j = 0; j < i; j++)
+            {
+                uint16_t bucket = cells[min(row[j] >> shift, SQUARE_CELLS)];
+                if (bucket < PAST)
+                {
+                    visit(bucket, j);
+                }
+                else if (bucket == DOUBTFUL)
+                {
+                    bucket = classify(row[j]);
+                    if (bucket < PAST)
+                    {
+                        visit(bucket, j);
+                    }
+                    else if (bucket == DOUBTFUL)
+                    {
+                        open.emplace_back(i, j);
+                    }
+                }
+            }
+            lengths.resize(open.size());
+            distances.getLengths(open.data(), open.size(), lengths.data());
+            for (size_t k = 0; k < open.size(); k++)
+            {
+                if (lengths[k] <= threshold)
+                {
+                    visit(static_cast<uint16_t>(getBucket(lengths[k], scale)), open[k].second);
+                }
+            }
+        }
+
+        // with the pairs of one row left open and their lengths
+        static size_t getBytes(int n)
+        {
+            return (SQUARE_CELLS + 1) * sizeof(uint16_t) + n * (sizeof(pair<int, int>) + sizeof(double));
+        }
+
+    private:
+        const WholeDistances &distances;
+        double threshold;
+        double scale;
+        int shift = 0;
+        vector<uint16_t> cells;
+        vector<pair<int, int>> open;
+        vector<double> lengths;
+
+        uint16_t classify(int32_t square) const
+        {
+            auto [least, greatest] = distances.getRange(square);
+            if (least > threshold)
+            {
+                return PAST;
+            }
+            size_t bucket = getBucket(least, scale);
+            return greatest <= threshold && getBucket(greatest, scale) == bucket ? static_cast<uint16_t>(bucket) : DOUBTFUL;
+        }
+    };
+
+    // the histogram countEdges makes, from the ranges; greatest bounds every length; nothing if a bucket holds more
+    // edges than limit, or most of them, as all of a bucket may have to be measured at once
+    static optional<EdgeHistogram> countEdges(const WholeDistances &distances, double threshold, double greatest,
+                                              size_t limit)
+    {
+        EdgeHistogram histogram;
+        histogram.sizes.assign(COARSE_BUCKETS, 0);
+        histogram.scale = getScale(min(threshold, greatest));
+        histogram.largest = min(threshold, greatest);
+        SquareBuckets buckets(distances, threshold, histogram.scale);
+        distances.forEachRow([&](int i, const int32_t *row)
+                             {
+                                 buckets.forEachPair(i, row, [&](uint16_t bucket, int)
+                                                     {
+                                                         histogram.sizes[bucket]++;
+                                                     });
+                             });
+        histogram.count = accumulate(histogram.sizes.begin(), histogram.sizes.end(), size_t(0));
+        // a few edges are always allowed
+        if (*max_element(histogram.sizes.begin(), histogram.sizes.end()) > min(limit, max(histogram.count / 8, SORT_SPARE_EDGES / 16)))
+        {
+            return nullopt;
+        }
+        return histogram;
+    }
+
+    // the slabs of fillEdges as words of a square and two vertices, each bucket in no order
+    template <class Consume>
+    static void fillBands(WholeDistances &distances, double threshold, const EdgeHistogram &histogram, size_t slabLimit,
+                          Consume consume, span<const size_t> &bounds)
+    {
+        vector<EdgeSlab> plans = planSlabs(distances, threshold, histogram, max<size_t>(1, slabLimit));
+        size_t largest = 0;
+        for (const EdgeSlab &plan : plans)
+        {
+            largest = max(largest, plan.size);
+        }
+        SlabStore<uint64_t> slab;
+        slab.reserve(largest);
+        vector<size_t> cursor(COARSE_BUCKETS);
+        SquareBuckets buckets(distances, threshold, histogram.scale);
+        for (const EdgeSlab &plan : plans)
+        {
+            size_t size = 0;
+            for (size_t b = plan.first; b < plan.last; b++)
+            {
+                cursor[b] = size;
+                size += histogram.sizes[b];
+            }
+            slab.resize(size);
+            distances.forEachRow([&](int i, const int32_t *row)
+                                 {
+                                     buckets.forEachPair(i, row, [&](uint16_t bucket, int j)
+                                                         {
+                                                             if (bucket >= plan.first && bucket < plan.last)
+                                                             {
+                                                                 slab[cursor[bucket]++] = Edge::packSquare(row[j], j, i);
+                                                             }
+                                                         });
+                                 });
+            assert(cursor[plan.last - 1] == size);
+            // the last slab needs no square again, and the pass may want the room
+            if (&plan == &plans.back())
+            {
+                distances.release();
+            }
+            bounds = span(cursor).subspan(plan.first, plan.last - plan.first);
+            if (!consume(slab))
+            {
+                return;
+            }
+        }
+    }
+
     // the end of the first bucket by which the histogram holds at least edges edges, or infinity
     static double getLengthAt(const EdgeHistogram &histogram, size_t edges)
     {
@@ -2722,8 +3349,6 @@ public:
     }
 
 private:
-    static constexpr size_t COARSE_BUCKETS = 2048;
-
     static double getScale(double limit)
     {
         double scale = limit > 0.0 ? static_cast<double>(COARSE_BUCKETS) / limit : 0.0;
@@ -2919,7 +3544,11 @@ private:
             {
                 // as few pieces as the limit allows, of even size, so the largest is no bigger than it must be
                 size_t pieces = (sizes[b] - 1) / limit + 1;
-                splitBucket(distanceMatrix, threshold, histogram, b, (sizes[b] + pieces - 1) / pieces, plans, grid);
+                // a cloud of whole numbers with such a bucket is read as doubles
+                if constexpr (!is_same_v<Distances, WholeDistances>)
+                {
+                    splitBucket(distanceMatrix, threshold, histogram, b, (sizes[b] + pieces - 1) / pieces, plans, grid);
+                }
                 close(b + 1);
                 continue;
             }
@@ -7862,6 +8491,14 @@ class Coboundary
 #else
     static constexpr size_t MAX_PAUSE = 63;
 #endif
+    // the least dimension at which whole numbers are looked for
+#if defined(HOMOLOGY_WHOLE_DIMENSION)
+    static constexpr size_t WHOLE_DIMENSION = HOMOLOGY_WHOLE_DIMENSION;
+#else
+    static constexpr size_t WHOLE_DIMENSION = 16;
+#endif
+    // a band of whole numbers holds at most this part of a slab, since its edges may all have to be measured
+    static constexpr size_t WHOLE_SHARE = 8;
     // the same for packed edges, whose sort makes up to one part per 8 edges
     static constexpr size_t PACKED_SPARE_BYTES = Persistence::SORT_SPARE_EDGES * sizeof(uint64_t) +
                                                  (Persistence::SORT_SPARE_EDGES / 8 + 1) * sizeof(size_t);
@@ -7920,6 +8557,10 @@ public:
                                       double &filtrationTime, vector<Cycle> *cycles = nullptr)
     {
         auto start = Clock::now();
+        if (auto intervals = streamWhole(points, options, threshold, filtrationTime, cycles, start))
+        {
+            return std::move(*intervals);
+        }
         PointDistances distances(points);
         // with no threshold and no homology pass the reduction is dense, and computing every distance
         // once into the matrix beats the four passes over the points, unless h2 or h3 may end early
@@ -8369,6 +9010,73 @@ private:
         return true;
     }
 
+    // the h1 pass on a wide cloud of whole numbers over a small scale; nothing if the cloud is none, or if another path
+    // suits it better
+    static optional<vector<Interval>> streamWhole(const vector<Point> &points, const Options &options, double &threshold,
+                                                  double &filtrationTime, vector<Cycle> *cycles, Clock::time_point start)
+    {
+#if defined(HOMOLOGY_NO_WHOLE) || defined(HOMOLOGY_H1_LISTS) || defined(HOMOLOGY_GENERAL_ALL)
+        return nullopt;
+#endif
+        int n = static_cast<int>(points.size());
+        if (n < 2 || n > Edge::PACKED_VERTICES || points.front().coords.size() < WHOLE_DIMENSION ||
+            getActiveDim(n, options, cycles, true) != 1)
+        {
+            return nullopt;
+        }
+        auto distances = WholeDistances::find(points);
+        if (!distances)
+        {
+            return nullopt;
+        }
+        // the lists of a sparse graph need no plane
+        auto isSparse = [&](size_t edges)
+        {
+            return 3 * ActiveH1::getListBytes(n, edges) < 2 * getBitsetBytes(n, 1);
+        };
+        if (!distances->isSharp(Persistence::COARSE_BUCKETS))
+        {
+            return nullopt;
+        }
+        // where most lengths are alike, as between the corners of a cube, all of a band may have to be measured; the bound of
+        // the longest length can be twice too long, so the guess is let off with twice what countEdges allows
+        auto [edges, most] = distances->guessEdges(options.threshold.value_or(numeric_limits<double>::infinity()), Persistence::COARSE_BUCKETS);
+        if (most > max(edges / 4, Persistence::SORT_SPARE_EDGES / 8) || (options.threshold && isSparse(edges)))
+        {
+            return nullopt;
+        }
+        // four bytes a pair, for clouds whose edges fit one slab, which has half the bytes it has for doubles; a threshold
+        // may leave few edges, which would not be worth them
+        if (!options.memory_budget && !options.threshold && static_cast<size_t>(n) * (n - 1) / 2 <= SLAB_EDGES)
+        {
+            distances->keepSquares();
+        }
+        optional<double> found = options.threshold ? options.threshold : distances->getRadius();
+        if (!found)
+        {
+            return nullopt;
+        }
+        double length = *found;
+        // a threshold far past the longest edge would leave every edge in one bucket
+        double greatest = options.threshold ? distances->getGreatest() : length;
+        size_t held = getPointBytes(points);
+        size_t limit = getSlabLimit(*distances, held, 0, options, getBitsetBytes(n, 1), false, true);
+        auto histogram = Persistence::countEdges(*distances, length, greatest, limit / WHOLE_SHARE);
+        if (!histogram || !canStream(*distances, options, cycles, *histogram) || isSparse(histogram->count))
+        {
+            return nullopt;
+        }
+        threshold = length;
+        if (!options.threshold)
+        {
+            cout << "Enclosing radius " << threshold << endl;
+        }
+        return streamActive(*distances, threshold, std::move(histogram), nullopt, nullopt,
+                            numeric_limits<double>::infinity(), options, held, start, filtrationTime, cycles, []()
+                            {
+                            });
+    }
+
     // the enclosing radius from a few rows on a cloud whose squares are all finite, or from every pair, which
     // checks each one
     static double getRadius(const PointDistances &distances, bool safe)
@@ -8395,9 +9103,16 @@ private:
             return SLAB_EDGES;
         }
         int n = distances.size();
-        size_t fixed = distances.getBytes() + held + adjacency + (packed ? PACKED_SPARE_BYTES : SORT_SPARE_BYTES) +
+        size_t fixed = distances.getBytes() + held + adjacency +
+                       (packed && !is_same_v<Distances, WholeDistances> ? PACKED_SPARE_BYTES : SORT_SPARE_BYTES) +
                        static_cast<size_t>(n) * VERTEX_BYTES;
         size_t record = packed ? sizeof(uint64_t) : sizeof(Entry);
+        // the measured edges of a band lie beside its words, and are sorted as pairs
+        if constexpr (is_same_v<Distances, WholeDistances>)
+        {
+            fixed += Persistence::SquareBuckets::getBytes(n);
+            record += sizeof(Entry) / WHOLE_SHARE;
+        }
         size_t budget = *options.memory_budget;
         auto getLimit = [&]()
         {
@@ -8473,6 +9188,31 @@ private:
         return trials;
     }
 
+    // the edges of a band as lengths and keys, in order
+    static void measure(const WholeDistances &distances, span<const uint64_t> band, vector<Entry> &measured)
+    {
+        array<pair<int, int>, 256> pairs;
+        array<double, 256> lengths;
+        measured.resize(band.size());
+        for (size_t start = 0; start < band.size(); start += pairs.size())
+        {
+            size_t count = min(pairs.size(), band.size() - start);
+            for (size_t k = 0; k < count; k++)
+            {
+                uint64_t word = band[start + k];
+                pairs[k] = {static_cast<int>(word >> 16 & 0xffff), static_cast<int>(word & 0xffff)};
+            }
+            distances.getLengths(pairs.data(), count, lengths.data());
+            for (size_t k = 0; k < count; k++)
+            {
+                measured[start + k] = {lengths[k], Edge::getKey(pairs[k].second, pairs[k].first)};
+            }
+        }
+        vector<size_t> counts;
+        vector<Entry> spare;
+        Persistence::sortBucket(measured.data(), measured.data() + measured.size(), counts, spare);
+    }
+
     // Kruskal's loop and the h1 pass run together over the sorted edges, one slab at a time, holding a
     // record only for each birth that owns a set
     // release is called once the last slab is consumed, so an owned matrix can go before the output grows
@@ -8482,7 +9222,7 @@ private:
     // (section 1.16); the caller then counts only the prefix, the edges up to the certified end (or a fraction of
     // it, in the tests), and the threshold is the radius bound until a resumed stream needs the radius itself
     template <class Distances, class Release>
-    static vector<Interval> streamActive(const Distances &distances, double &threshold,
+    static vector<Interval> streamActive(Distances &distances, double &threshold,
                                          optional<EdgeHistogram> histogram, optional<EdgeHistogram> prefix,
                                          optional<PointGrid> grid, double cutoff, const Options &options, size_t held,
                                          Clock::time_point start, double &filtrationTime, vector<Cycle> *cycles,
@@ -8549,7 +9289,8 @@ private:
         }
         // a trial needs the lists, whose first entries are the witness candidates
         bool lists = useLists(first, false) || (!prefix && !trials.empty());
-        bool packed = false;
+        constexpr bool whole = is_same_v<Distances, WholeDistances>;
+        bool packed = whole;
         if constexpr (is_same_v<Distances, DistanceMatrix>)
         {
             packed = n > 1 && n <= Edge::PACKED_VERTICES && distances.getFloats(1);
@@ -8586,6 +9327,9 @@ private:
             // many each time it happens again
             size_t pause = 0;
             size_t waiting = 0;
+            // the lengths of a band's edges that are not safe, where the slab holds squares of whole numbers
+            vector<Entry> measured;
+            [[maybe_unused]] double reached = 0.0;
             auto consume = [&](auto &slab)
             {
                 auto started = Clock::now();
@@ -8595,6 +9339,7 @@ private:
                 size_t words = sizeof(slab[0]) / sizeof(uint64_t);
                 // the edges taken since the pass last saw the slab, which it does once a block, however the bands fall
                 size_t unseen = ActiveH1::PLANE_BLOCK;
+                [[maybe_unused]] size_t offset = 0;
                 // where the last band starts: the last time a pass that waits for room in the slab is sure to ask
                 size_t last = 0;
                 size_t before = 0;
@@ -8613,7 +9358,18 @@ private:
                             unseen = 0;
                         }
                         size_t count = min(ActiveH1::PLANE_BLOCK - unseen, end - start);
-                        for (const auto &record : slab.renew(start).first(count))
+                        auto records = [&]()
+                        {
+                            if constexpr (whole)
+                            {
+                                return span<const Entry>(measured).subspan(start - offset, count);
+                            }
+                            else
+                            {
+                                return slab.renew(start).first(count);
+                            }
+                        }();
+                        for (const auto &record : records)
                         {
                             auto [value, key] = Edge::unpack(record);
                             if (value <= skipped)
@@ -8671,12 +9427,24 @@ private:
                         else
                         {
                             kept = pass.takeSafe(band.data(), band.data() + band.size());
-                            pause = 2 * kept > end - begin ? min(2 * pause + 1, MAX_PAUSE) : 0;
+                            // a length costs more than to ask
+                            pause = 2 * kept > end - begin && !whole ? min(2 * pause + 1, MAX_PAUSE) : 0;
                             waiting = pause;
                         }
                         unsorted += end - begin - kept;
                         unsortedPlanar += pass.isPlanar() ? end - begin - kept : 0;
                         taken += end - begin - kept;
+                        if constexpr (whole)
+                        {
+                            measure(distances, band.first(kept), measured);
+                            // the bands follow each other, whatever their ranges said (M73)
+                            assert(measured.empty() || measured.front().first >= reached);
+                            reached = measured.empty() ? reached : measured.back().first;
+                            offset = begin;
+                            take(begin, begin + kept);
+                            begin = end;
+                            continue;
+                        }
                         // the edges before the band are taken: the sort's spare buffer may lie there, past the planes;
                         // else it goes before the pass runs
                         {
@@ -8840,6 +9608,13 @@ private:
                                                  getAdjacency(all, lists && useLists(all, true)), grid.has_value());
                     }
                 }
+                if constexpr (whole)
+                {
+                    // once, as growing would hold the old lengths and the new
+                    measured.reserve(*max_element(histogram->sizes.begin(), histogram->sizes.end()));
+                    Persistence::fillBands(distances, threshold, *histogram, slabLimit, consume, bounds);
+                    cout << "Measured " << taken - unsorted << " of " << taken << " edges between whole numbers" << endl;
+                }
                 if constexpr (is_same_v<Distances, DistanceMatrix>)
                 {
                     if (packed)
@@ -8851,9 +9626,12 @@ private:
                              << " on class planes, and sorted " << beside << " bands beside planes in the slab" << endl;
                     }
                 }
-                if (!packed)
+                if constexpr (!whole)
                 {
-                    Persistence::fillEdges(distances, threshold, *histogram, slabLimit, consume, grid ? &*grid : nullptr);
+                    if (!packed)
+                    {
+                        Persistence::fillEdges(distances, threshold, *histogram, slabLimit, consume, grid ? &*grid : nullptr);
+                    }
                 }
             }
             // the grid goes before the output grows
