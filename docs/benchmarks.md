@@ -35,8 +35,6 @@ In the tables, H1 means degrees 0 and 1. H≤2 means all degrees up to 2. Each c
 | GUDHI | 3.13.0, Python package |
 | giotto-ph | 0.2.4, Python package |
 
-I did not run holos.
-
 ## Session D: version 0.1.0
 
 I used the engine, script and build options from commit `e151100`. That commit has the engine and the command line in one file, `src/homology.cpp`. They are now in `src/engine.hpp` and `src/main.cpp`. Apart from that split, only comments have changed in them. The library wrapper, the build of the library and the checks in `bench/run.py` have also changed. I used the modified copy of Ripser described under "Reproducing". I compared PCPH with Ripser, RedZeD and Perseus on the main suite. For the rest, I compared it with RedZeD and Perseus. The names match the output of `bench/run.py`. RedZeD's times exclude computing the distances it received.

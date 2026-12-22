@@ -81,7 +81,7 @@ python tests/differential.py 500 2 --jobs 4 --ripser path/to/ripser
 python tests/theory.py 4000 2
 ```
 
-When the results agree with plain reduction, that is evidence for the inputs I tested. It does not prove that the program is correct.
+PCPH agrees with plain boundary reduction on every input in these test suites. However, testing cannot cover every possible input, so some edge cases may remain undetected.
 
 ## Benchmarks
 
