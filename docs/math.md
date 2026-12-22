@@ -1,14 +1,13 @@
 # The mathematics of the engine
 
-Definitions, lemmas and theorems behind the homology passes of `src/homology.cpp`, for every degree where they hold:
-each with a proof, a small example, what breaks without its hypotheses, and what is known about its origin. The
-statements are numbered M1 to M88, and the comments of the source refer to them by these numbers.
+This file holds the definitions, lemmas and theorems behind the homology passes of `src/homology.cpp`. They are stated for every degree
+where they hold. Each one has a proof. Most have a small example and say what breaks without a hypothesis. The status notes say what is known about where
+a result comes from. The statements are numbered M1 to M88. Comments in the source use the same numbers.
 
-**How the results were checked.**
-`tests/theory.py` tries most of the statements on thousands of small random filtrations, K = 1 to 6, against a plain boundary
-reduction (section 11 says which, and which not). A mutant of that test drops one hypothesis at a time and must be
-caught; there are 39 such mutants, not one for every hypothesis here. These proofs have not been peer reviewed, and a
-test that finds no error is not a proof.
+**How the results were checked.** The script `tests/theory.py` tries most of the statements on thousands of small random filtrations, with
+K = 1 to 6. It compares them with a plain boundary reduction. Section 11 lists which statements it covers and which it does not. The script
+also has 39 mutants. Each one breaks a hypothesis or a rule on purpose, and the test must catch it. Not every hypothesis here has a mutant. The proofs have not been
+peer reviewed. A test that finds no error is not a proof.
 
 **Status words.**
 
@@ -21,10 +20,11 @@ test that finds no error is not a proof.
 | *derived here* | proved for this file; what is known of its parts is said beside it |
 | *no source found* | not stated in the papers and programs examined (section 12 and `docs/reference.md`). Not a claim of being first |
 
-**In which order to read.** The numbers follow the order in which the results were proved, not the order in this file. New to persistence: section 13 first
-(what a reduction is, why it gives the bars, why a run may stop), then sections 1 and 2. Then any row of this table.
+**In which order to read.** The numbers follow the order in which the results were proved. The file itself is in a different order. If persistence
+is new to you, start with section 13. It explains what a reduction is, why it gives the bars, and why a run may stop early. Then read sections
+1 and 2. After that you can start at any row of this table.
 
-**What rests on what.** Each part of the engine and the statements it needs.
+**What rests on what.** This table lists the parts of the engine and the statements each one needs.
 
 | Part of the engine | Statements |
 | --- | --- |

@@ -1,7 +1,6 @@
 # Benchmarks
 
-Four sessions, kept apart. They differ in the version of this engine, the inputs and the memory limit, so rows of different sessions must not be
-compared or joined. Session D is the one that describes version 0.1.0.
+Each of the four sessions has its own results. The sessions differ in engine version, inputs and memory limit. Do not compare or combine rows from different sessions. Session D describes version 0.1.0.
 
 | Session | Date | Engine | Compared with | Memory limit | Time limit |
 | --- | --- | --- | --- | --- | --- |
@@ -10,30 +9,21 @@ compared or joined. Session D is the one that describes version 0.1.0.
 | C | 15 December 2026 | commit `8cba82b`; `ef24447` for the distance step and the matrix tables | five programs | 8 GiB | 1,800 s |
 | D | 22 December 2026 | version 0.1.0 | Ripser, RedZeD and Perseus | 8 GiB | 600 s |
 
-The commits are those of this repository. Sessions A to C ran the same engine source before it entered this repository; `ef24447` differs from
-`8cba82b` in the reader of binary matrices only.
+The commit hashes refer to this repository. The source that ran in sessions A to C is the source in the commits listed for them. The only difference between `ef24447` and `8cba82b` is the binary matrix reader.
 
 ## Method
 
-- **Machine.** AMD Ryzen 7 5700X, 16 GB of memory, Windows 11, one benchmark process at a time.
-- **Compiler.** MSYS2 UCRT64 g++ 15.2, `-O3 -march=native -DNDEBUG -static`. Session D adds `--param inline-unit-growth=1000` for every program g++ compiles.
-- **Time** is the wall time of a fresh process from start to exit: reading the input, computing and writing the bars. Each figure is a median, of
-  five runs for the main suite and three for the rest unless a table says otherwise.
-- **Memory** is the highest peak working set of the runs, in MiB (written MB in the output of the script).
-- **Limits.** A run past the memory limit is stopped by the benchmark and written *memory*, one past the time limit *timeout*. *Not run* means that
-  the peak was estimated past the limit from smaller inputs; it is no measurement.
-- **Same task.** Every program computes the same degrees over ℤ₂ with one thread. Every input is a point cloud or a distance matrix.
-  Without a threshold in the name of the input, all stop at the enclosing radius. GUDHI and giotto-ph are given that radius, computed beforehand and not timed.
-- **Same bars.** The script matches the bars of every program one to one with those of this engine. Two builds of this engine must agree exactly. For the
-  others the ends may differ by 2·10⁻⁵ of their value and a small absolute amount, also when all read one matrix.
-  From points, where some programs compute in float32, a bar shorter than that rounding may be missing on one side. A program is
-  run several times for its time, and the bars of its last run are compared. "Same bars" below means that this passed for every program and input that
-  finished. It says nothing about the others.
-- **Python.** GUDHI and giotto-ph are Python modules. Their time includes starting Python; the time of their own call follows a slash.
-- **RedZeD reads distances only.** It is handed a float32 matrix that was computed beforehand and not timed, while the others start from the points. This
-  favours RedZeD. The tables of its distance step and of one common matrix in session C correct for it.
+- **Machine.** I ran one benchmark process at a time on Windows 11 with an AMD Ryzen 7 5700X and 16 GB of memory.
+- **Compiler.** I used MSYS2 UCRT64 g++ 15.2 with `-O3 -march=native -DNDEBUG -static`. In session D, Perseus was built without `-DNDEBUG`. Session D adds `--param inline-unit-growth=1000` for every program g++ compiles.
+- **Time.** I measure wall time from the start of a fresh process until it exits. This includes reading the input, computing and writing the bars. Unless a table says otherwise, I report the median of five runs for the main suite and three for the rest.
+- **Memory.** I report the highest peak working set across the runs in MiB. The script labels it MB.
+- **Limits.** The benchmark stops a run that passes the memory limit and marks it *memory*. It stops a run that passes the time limit and marks it *timeout*. *Not run* means I estimated from smaller inputs that the peak would pass the limit. There is no measurement for that program on that input.
+- **Same task.** Every program computes the same degrees over ℤ₂ on one thread. Each input is a point cloud or a distance matrix. If the input name has no threshold, every program stops at the enclosing radius. GUDHI and giotto-ph receive that radius as an input. It is computed ahead of time and left out of their times.
+- **Same bars.** The script matches each program's bars one to one with this engine's bars. Two builds of this engine must agree exactly. For the other programs, a birth may differ by 2·10⁻⁵ of its value plus a small absolute amount. A death may differ by 2·10⁻⁵ of the larger of the two deaths, or by that absolute amount if it is larger. This applies even when every program reads the same matrix. Some programs compute in float32 when they start from points. A bar shorter than that rounding may be missing on one side. I run each program several times to measure its time and compare the bars from its last run. "Same bars" below means every program passed the comparison on every input it finished. It tells us nothing about runs that did not finish.
+- **Python.** GUDHI and giotto-ph are Python modules. Their times include starting Python. The time for the module call follows a slash.
+- **RedZeD reads distances only.** I give RedZeD a float32 matrix that I compute ahead of time and leave out of its time. The other programs start from the points. This favours RedZeD. Session C accounts for this in two tables, one with RedZeD's distance step and one with a common matrix.
 
-In the tables, H1 means degrees 0 and 1, H≤2 all degrees up to 2. Each cell gives seconds, then MiB. t is the threshold. Bold marks the best of a row.
+In the tables, H1 means degrees 0 and 1. H≤2 means all degrees up to 2. Each cell gives seconds first and then MiB. t is the threshold. Bold marks the best result in each row.
 
 ### Versions
 
@@ -45,14 +35,13 @@ In the tables, H1 means degrees 0 and 1, H≤2 all degrees up to 2. Each cell gi
 | GUDHI | 3.13.0, Python package |
 | giotto-ph | 0.2.4, Python package |
 
-holos was not run.
+I did not run holos.
 
 ## Session D: version 0.1.0
 
-Commit `e151100`; the release changes only comments of the engine after it. Compared with Ripser, RedZeD and Perseus on the main suite, and with RedZeD and
-Perseus on the rest. The names are those `bench/run.py` prints. The seconds of RedZeD leave out the distances it was handed.
+I used the engine, script and build options from commit `e151100`. Since then, `src/homology.cpp` has changed only in its comments. The library wrapper, the build of the library and the checks in `bench/run.py` have also changed. I used the modified copy of Ripser described under "Reproducing". I compared PCPH with Ripser, RedZeD and Perseus on the main suite. For the rest, I compared it with RedZeD and Perseus. The names match the output of `bench/run.py`. RedZeD's times exclude computing the distances it received.
 
-Every program gave the same bars on every input it finished, compared as said above. "Level" is a difference of at most 5% or 1 ms.
+Every program passed the bar comparison above on every input it finished. "Level" means a difference of at most 5% or 1 ms.
 
 | Inputs | Rows | PCPH fastest | Level | Lost |
 | --- | --- | --- | --- | --- |
@@ -61,12 +50,9 @@ Every program gave the same bars on every input it finished, compared as said ab
 | The same, one float32 matrix for all | 23 | 22 | 1, with Perseus | 0 |
 | Real point clouds | 12 | 10 | 0 | 2, to RedZeD |
 
-The six losses are all in H1, on inputs of 1,000 to 2,000 points or, for otter hiv and genome, about 1,100 to 1,400: mnist 1000 (1.18 times slower), cifar 2000 (2.3), mlp layer256 2000 (1.5), mlp layer128 2000
-(1.05), otter hiv (2.6) and otter genome (2.3). On the four from machine learning PCPH needs 0.020 to 0.050 s when it reads the matrix, so there
-most of its time goes into distances. The other two were not run from a matrix. RedZeD also used less memory on these six, on fashion 5000, cifar pca100 5000 and mlp layer64 2000, and slightly less on otter senate.
+All six losses were in H1. Four were on inputs of 1,000 to 2,000 points. PCPH was 1.18 times slower on mnist 1000, 2.3 times slower on cifar 2000, 1.5 times slower on mlp layer256 2000 and 1.05 times slower on mlp layer128 2000. The other two inputs, otter hiv and otter genome, had about 1,100 to 1,400 points. PCPH was 2.6 times slower on otter hiv and 2.3 times slower on otter genome. On the four machine learning inputs, PCPH takes 0.020 to 0.050 s when it reads the matrix. Most of its time on those inputs goes into computing distances. I did not run the other two from a matrix. RedZeD also used less memory on all six. It used less on fashion 5000, cifar pca100 5000 and mlp layer64 2000, and slightly less on otter senate.
 
-This session has no rows of the stress and large tiers of the script, and none for the scans of 35,947 and 100,250 points. The clouds on spheres and tori that took
-minutes in session B belong to the stress tier, and nothing here says how the release does on them.
+This session has no rows from the script's stress or large tiers. It also has no rows for the scans of 35,947 and 100,250 points. The clouds on spheres and tori that took minutes in session B are part of the stress tier. This session gives no results for the release on those clouds.
 
 **Main suite**, medians of five
 
@@ -155,18 +141,13 @@ minutes in session B belong to the stress tier, and nothing here says how the re
 | bunny 8171, H1 | **0.590**, **28.5** | 2.37, 1,194 | 2.39, 412 |
 | dragon 22998, H1 | **6.73**, **220** | not run | 28.6, 3,231 |
 
-The file of the dragon was missing when the tier first ran, so its row was measured in a second run right after, with the same programs and limits.
-Perseus was left out of that row because its estimated peak is past the limit. The real tier as published also holds the two larger scans, so the last
-command below runs longer than this session did.
+The dragon file was missing when the tier first ran. I measured that row in a second run right after, using the same programs and limits. I left Perseus out of that row because its estimated peak exceeds the limit. The published real tier also includes the two larger scans. The last command below therefore runs longer than this session did.
 
 ## Sessions A and B: 14 December 2026
 
-These and session C describe an engine that is no longer current. They are kept because they are the only comparison with all five programs. Not every program ran or finished on
-every input.
+Sessions A to C used an older version of the engine. I kept them because they are the only comparison with all five programs. Some programs did not run or did not finish on some inputs.
 
-Session A stopped after the rows below, when a run of Ripser grew towards the 10 GiB limit and left the machine short of memory. The log
-records that run as stopped at the limit, but the session was ended at the same time, so its cell is no clean failure of Ripser. Session B continued with 8 GiB.
-Results of up to 20% apart mean little in these sessions, as repeated runs of one program varied by that much.
+I ended session A after the rows below, when a Ripser run neared the 10 GiB limit and left the machine short of memory. The log marks that run as stopped at the limit. I ended the session at the same time, so the cell is not a clear failure of Ripser. Session B continued with an 8 GiB limit. Repeat runs of the same program varied by up to 20% in these sessions, so differences of that size mean little.
 
 **Session A, main suite**
 
@@ -235,7 +216,7 @@ Results of up to 20% apart mean little in these sessions, as repeated runs of on
 | Stanford bunny 35,947, H1 | 10.9, 262 | not run | not run | not run | not run | not run |
 | Stanford dragon 100,250, H1 | 262, 2,358 (session C) | not run | not run | not run | not run | not run |
 
-Some cells of Ripser, GUDHI and giotto-ph in the two tables of session B were measured the next night, with the same engine, limits and machine.
+I measured some cells for Ripser, GUDHI and giotto-ph in the two session B tables the next night. I used the same engine, limits and machine.
 
 ## Session C: 15 December 2026
 
@@ -282,10 +263,9 @@ Some cells of Ripser, GUDHI and giotto-ph in the two tables of session B were me
 | sphere 8,000, H≤2 t0.274 | **0.463**, **40.6** | 0.69, 769 | 4.31, 267 | 7.66, 55.6 | 2.04 / 0.792, 185 | 9.12 / 7.76, 197 | 4.9 |
 | sphere 16,000, H≤2 t0.1 | **1.17**, **20.6** | 1.68, 3,005 | 1.78, 620 | 2.32, 30.7 | 1.53 / 0.254, 149 | 3.08 / 1.71, 159 | 3.44 |
 
-*Failed*: GUDHI's Python interface could not allocate an array of all edges.
+*Failed* means GUDHI's Python interface could not allocate an array of all edges.
 
-**RedZeD with its own distance step.** The step is the formula of RedZeD's `pairwise_distances` on one thread. Only rows where it changes the order, or
-where RedZeD stays ahead, are shown. Seconds.
+**RedZeD with its own distance step.** The distance step uses the formula from RedZeD's `pairwise_distances` on one thread. The table shows times in seconds. It includes only rows where adding the step changes the order or RedZeD stays ahead.
 
 | Input | PCPH | RedZeD (handed distances) | its distance step (call / process) | RedZeD + call | Faster |
 | --- | --- | --- | --- | --- | --- |
@@ -304,7 +284,7 @@ where RedZeD stays ahead, are shown. Seconds.
 | mlp layer64 10000 d1 | 4.42 | 4.53 | 0.872 / 1.12 | 5.4 | PCPH (was level) |
 | patches 5000 R8 d1 | 3.5 | 2.57 | 0.345 / 0.54 | 2.92 | RedZeD |
 
-**One float32 matrix for every program.** Reading and persistence only, no distances.
+**One float32 matrix for every program.** The times cover reading the matrix and computing persistence. They exclude computing distances.
 
 | Input | PCPH | Perseus | RedZeD | Ripser | PCPH from the points |
 | --- | --- | --- | --- | --- | --- |
@@ -334,29 +314,19 @@ where RedZeD stays ahead, are shown. Seconds.
 | otter hiv d1 | 0.034, 18.0 | **0.031, 25.9** | 0.048, 13.9 | 0.449, 31.3 | 0.123, 29.6 |
 | otter genome d1 | 0.049, 27.7 | **0.042, 42.3** | 0.078, 20.5 | 0.274, 25.2 | 0.176, 43.0 |
 
-Seen together, sessions A to C show where that engine lost. RedZeD was ahead on H1 of wide clouds (MNIST, Fashion-MNIST, CIFAR-10, one layer of activations,
-two sets of Otter et al.), on image patches and on the noisy circle, also with its distance step added. From one matrix Perseus was 1.07 to 1.26 times faster on
-nine H1 rows and RedZeD on one. Perseus was 1.11 times faster on o3 4,096. Ripser and RedZeD used less memory on several small inputs, and Perseus on the cube of
-1,000 points at H≤3.
+Across sessions A to C, RedZeD was faster on H1 for wide clouds from MNIST, Fashion-MNIST, CIFAR-10, one layer of activations and two sets from Otter et al. It also led on image patches and the noisy circle. It stayed ahead on these inputs with its distance step included. With a common matrix, Perseus was 1.07 to 1.26 times faster on nine H1 rows. RedZeD was faster on one H1 row. Perseus was 1.11 times faster on o3 4,096. Ripser and RedZeD used less memory on several small inputs. Perseus used less memory on the cube of 1,000 points at H≤3.
 
 ## Reproducing
 
-The benchmark script reads peak memory through the Windows API, so it runs on Windows only.
+The benchmark script runs only on Windows because it reads peak memory through the Windows API.
+
+First build `ph_cli`.
 
 ```sh
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4
-uv run bench/ml.py
-uv run bench/real.py
-uv run bench/run.py --engines ours,ripser,redzed,perseus
-uv run bench/run.py --ml --engines ours,redzed,perseus
-uv run bench/run.py --ml --matrix --engines ours,redzed,perseus
-uv run bench/run.py --real --engines ours,redzed,perseus
 ```
 
-`uv` installs the Python packages that each script names. Other tiers are `--stress`, `--real` and `--large`; `--only` picks rows and `--reps` sets the number
-of runs. GUDHI and giotto-ph are installed by the script when asked for.
-
-**Other programs** are not part of this repository. Clone each into `external/competitors` and check out the version above:
+**The other programs** live outside this repository. Clone each into `external/competitors` and check out the version listed above.
 
 ```sh
 git clone https://github.com/Ripser/ripser external/competitors/ripser
@@ -364,7 +334,12 @@ git clone https://github.com/nkershaw01/RedZeD external/competitors/redzed
 git clone https://github.com/viditnanda/perseus external/competitors/perseus
 ```
 
-They were built with the flags of this engine, into the folder of `ph_cli`:
+Then make two changes to the Ripser clone. Both leave the algorithm unchanged.
+
+- Print values with all digits of a float32. Six digits can turn a short bar into an empty one, which the comparison would report as missing.
+- On Windows, open a binary matrix in binary mode and stop at its last whole value. Ripser cannot read those files on Windows without these changes.
+
+Build all three with the flags below and put them in the same folder as `ph_cli`. Perseus is built without `-DNDEBUG`.
 
 ```sh
 FLAGS="-O3 -march=native -DNDEBUG -static --param inline-unit-growth=1000"
@@ -373,11 +348,17 @@ g++ -std=c++17 $FLAGS external/competitors/redzed/python/cpp/redzed.cpp -o build
 g++ -std=c++17 -O3 -march=native -static --param inline-unit-growth=1000 -pthread -Iexternal/competitors/perseus/include external/competitors/perseus/src/perseus.cpp -o build/bin/perseus
 ```
 
-The copy of Ripser had two changes that do not touch its algorithm. It printed values with all digits of a float32, as six digits can turn a short bar
-into an empty one. On Windows it opened binary matrices in binary mode and stopped at the last whole value. Without the first change the comparison
-of bars can report short ones as missing; without the second Ripser cannot read binary matrices on Windows.
+**Get the data and run the benchmarks.**
 
-**Data.** Generated clouds come from fixed seeds. Three inputs of the main suite are example files of Ripser, read from its clone. `uv run bench/real.py`
-downloads the Stanford scans (Stanford Computer Graphics Laboratory, for research use with credit) and the point clouds of Otter et al. (2017).
-`uv run bench/ml.py` downloads MNIST, Fashion-MNIST and CIFAR-10 from OpenML and prepares the other sets, whose sources and terms it lists. No dataset is
-stored in this repository.
+```sh
+uv run bench/ml.py
+uv run bench/real.py
+uv run bench/run.py --engines ours,ripser,redzed,perseus
+uv run bench/run.py --ml --engines ours,redzed,perseus
+uv run bench/run.py --ml --matrix --engines ours,redzed,perseus
+uv run bench/run.py --real --engines ours,redzed,perseus
+```
+
+`uv` installs the Python packages each script lists. Use `--stress`, `--real` or `--large` to run the other tiers. Use `--only` to pick rows and `--reps` to set the number of runs. The script installs GUDHI and giotto-ph if you request them.
+
+**Data.** The generated clouds use fixed seeds. The main suite reads three Ripser example files from its clone. `uv run bench/real.py` downloads the Stanford scans and the point clouds of Otter et al. (2017). The Stanford Computer Graphics Laboratory provides the scans for research use with credit. `uv run bench/ml.py` downloads MNIST, Fashion-MNIST and CIFAR-10 from OpenML. It also prepares the other sets and lists their sources and terms. This repository stores no datasets.

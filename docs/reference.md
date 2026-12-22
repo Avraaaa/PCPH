@@ -1,162 +1,97 @@
 # References and prior work
 
-Which part of the engine comes from which work, by concept. Theorem numbers M1 to M88 are those of `docs/math.md`.
+This page gives the sources for each part of the engine, grouped by concept. Theorem numbers M1 to M88 come from `docs/math.md`.
 
-Four relations are kept apart:
+- **Established** means I use a textbook or long-published result as it is.
+- **Borrowed** means I chose to use something from the named work and credit it in the source.
+- **Related** means published or public work does the same thing or something close. I took nothing from it. Where it does the same thing, that work has priority.
+- **Not identified** means I found no equivalent in the literature and programs I examined. My search was limited, and the question of who was first stays open.
 
-- **Established**: textbook or long published, used as it is.
-- **Borrowed**: taken on purpose from the named work, and credited in the source.
-- **Related**: published or public work that has the same thing, or something near it, and from which nothing was taken.
-  Where it is the same, it has the priority.
-- **Not identified**: no equivalent in the literature and programs examined. This is a statement about a bounded search,
-  not a claim of being first.
-
-This project was developed in private before its first release, so its own dates give it no priority over a public work.
-Works marked † are cited from memory or through another paper; their text was not checked for this project.
+I developed this project in private before its first release. Its own dates give it no priority over public work. I cite works marked † from memory or through another paper. I did not check their text for this project.
 
 ## Reduction and cohomology
 
-*Established.* Persistence and its matrix reduction (Edelsbrunner, Letscher and Zomorodian 2002†; Zomorodian and Carlsson
-2005†); shortest spanning trees for degree 0 (Kruskal 1956†); clearing (Chen and Kerber 2011†); the equality of the bars of
-homology and cohomology (de Silva, Morozov and Vejdemo-Johansson 2011).
+*Established.* The engine uses persistence and its matrix reduction (Edelsbrunner, Letscher and Zomorodian 2002†, and Zomorodian and Carlsson 2005†). It uses shortest spanning trees for degree 0 (Kruskal 1956†) and clearing (Chen and Kerber 2011†). The bars of homology and cohomology are equal (de Silva, Morozov and Vejdemo-Johansson 2011).
 
-*Borrowed.* The cohomology path follows Ripser (Bauer 2021): an implicit coboundary matrix, clearing in cohomology, apparent
-and emergent pairs, the enclosing radius as the default threshold, packed distances and sorted sparse rows. The test for an
-apparent facet uses Proposition 5 of Bauer, Matuszewski and Vejdemo-Johansson (2024). Cycles come from the cohomology
-reduction as in Čufar and Virk (2023). Vertex weights follow Anai et al. (2019)† and Hickok et al. (2024)†, with p = 1.
-Hashing and binomial numbering follow Knuth†.
+*Borrowed.* The cohomology path follows Ripser (Bauer 2021). It uses an implicit coboundary matrix and clears in cohomology. It uses apparent and emergent pairs. The enclosing radius is the default threshold. Distances are packed, and sparse rows are sorted. The test for an apparent facet uses Proposition 5 of Bauer, Matuszewski and Vejdemo-Johansson (2024). The engine gets cycles from the cohomology reduction as in Čufar and Virk (2023). Vertex weights follow Anai et al. (2019)† and Hickok et al. (2024)† with p = 1. Hashing and binomial numbering follow Knuth†.
 
 ## Active enumeration
 
-*Borrowed.* The homology passes are built on RedZeD (Kapulkin and Kershaw 2026): exhaustive reduction, and enumerating only
-the simplices that have a facet with a live set. The bucket sort of the edges, bit rows of earlier edges and inverse sets
-come from the same work.
+*Borrowed.* The homology passes build on RedZeD (Kapulkin and Kershaw 2026). They reduce exhaustively and list only simplices with a facet that has a live set. The edge bucket sort, bit rows of earlier edges and inverse sets also come from RedZeD.
 
-*Related.* The sets kept for each simplex are annotations in another form (Busaryev et al. 2012; Boissonnat, Dey and Maria
-2013; Dey, Fan and Wang 2014). The first version of the compressed annotation matrix (arXiv 1304.6813v1, section 4.1)
-already postpones writing down a creator. Lists with stale entries cleaned on reading are in MiniSat, and checked against a
-forward record in Luo and Carey (2019). Recognising a birth by its first child is the apparent pair of Bauer (2021), Lemma
-3.3, and RedZeD's Proposition 3.2. The filter in front of the table of live sets is a blocked Bloom filter (Bloom 1970†;
-Putze, Sanders and Singler 2007†; Lang et al. 2019).
+*Related.* The sets for each simplex are another way to store annotations (Busaryev et al. 2012, Boissonnat, Dey and Maria 2013, and Dey, Fan and Wang 2014). The first version of the compressed annotation matrix (arXiv 1304.6813v1, section 4.1) already delays writing down a creator. MiniSat cleans stale list entries when it reads them. Luo and Carey (2019) check such entries against a forward record. Recognising a birth by its first child is the apparent pair from Lemma 3.3 of Bauer (2021) and Proposition 3.2 of RedZeD. The filter in front of the live-set table is a blocked Bloom filter (Bloom 1970†, Putze, Sanders and Singler 2007†, and Lang et al. 2019).
 
-*Not identified.* One depth-first walk of an edge's star through every degree that goes down only below births; checking
-stale inverse entries by content inside a reduction.
+*Not identified.* I found no equivalent for a single depth-first walk through every degree of an edge's star that descends only below births. I also found none for checking stale inverse entries by their contents during a reduction.
 
 ## Order, keys and neighbour rows
 
-*Borrowed.* A triangle ordered by its longest edge and then its third vertex (Dory, Aggarwal and Periwal 2021); a cofacet
-listed from one facet only (Bauer, Matuszewski and Vejdemo-Johansson 2024, Theorem 3, of which the rule here is the mirror
-image).
+*Borrowed.* The engine orders a triangle by its longest edge, then by its third vertex (Dory, Aggarwal and Periwal 2021). It lists each cofacet from only one facet. The rule here mirrors Theorem 3 of Bauer, Matuszewski and Vejdemo-Johansson (2024).
 
-*Related.* The same parent rule is in Perseus (`rips_engine.hpp`). Neighbour rows that carry the order of an edge are in Dory
-and in the edge collapser of GUDHI and giotto-ph. A renumbered bit matrix of an edge's common neighbours is used for counting
-cliques by Almasri et al. (2022) and G2Miner (Chen and Arvind 2022); flagser (Lütgehetmann et al. 2020) keeps one for the
-whole graph.
+*Related.* Perseus uses the same parent rule (`rips_engine.hpp`). Dory and the edge collapser in GUDHI and giotto-ph use neighbour rows that carry the order of an edge. Almasri et al. (2022) and G2Miner (Chen and Arvind 2022) count cliques with a renumbered bit matrix of an edge's common neighbours. flagser (Lütgehetmann et al. 2020) keeps one bit matrix for the whole graph.
 
-*Not identified.* Rank-carrying rows and per-star planes inside a homology pass for persistence.
+*Not identified.* I found no equivalent for using rows that carry ranks and planes for each star inside a homology pass for persistence.
 
 ## Streaming the edges
 
-*Borrowed.* Sorting with limited storage by repeated passes (Munro and Paterson 1980); time against a stated workspace, which
-is how `--memory` is presented (Banyassady, Barba and Mulzer 2017); bands of pair lengths from a spatial structure into a
-continuing Kruskal (MemoGFK, Wang et al. 2021); cells of points (Bentley 1975).
+*Borrowed.* The engine sorts in repeated passes when storage is limited (Munro and Paterson 1980). The `--memory` option presents the trade-off between time and a stated workspace (Banyassady, Barba and Mulzer 2017). MemoGFK (Wang et al. 2021) feeds bands of pair lengths from a spatial structure into a continuing Kruskal run. The engine takes the bands of lengths from there. It uses cells of points (Bentley 1975).
 
-*Related.* Batches generated again instead of stored (Chan and Chen 2007; Banyassady, Barba and Mulzer 2017); a budget of M
-edges for clustering (Loewenstein et al. 2008); pairs of cells skipped by their range of distances (Hjaltason and Samet
-1998); cell bounds without a tolerance (Corrfunc, Sinha and Garrison 2019); H1 without all distances at once (Koyama, Mémoli,
-Robins and Turner 2026); a stream of edges into a continuing reduction (Vejdemo-Johansson 2011).
+*Related.* Chan and Chen (2007) and Banyassady, Barba and Mulzer (2017) regenerate batches to save storing them. Loewenstein et al. (2008) use a budget of M edges for clustering. Hjaltason and Samet (1998) skip cell pairs based on their range of distances. Corrfunc uses cell bounds without a tolerance (Sinha and Garrison 2019). Koyama, Mémoli, Robins and Turner (2026) compute H1 without holding all distances at once. Vejdemo-Johansson (2011) streams edges into a continuing reduction.
 
-*Not identified.* Every Rips edge, in the exact order, regenerated under a cap into one continuing H1 reduction; bounds of
-cells that hold for the rounded lengths at both ends (M84).
+*Not identified.* I found no equivalent for regenerating every Rips edge under a cap, in the exact order, and feeding the edges into one continuing H1 reduction. I also found none for cell bounds that hold for the rounded lengths at both ends (M84).
 
 ## Ending below the enclosing radius
 
-*Borrowed.* That a new H1 class needs an edge without a strictly closer third point (Smith and Kurlin 2024, Proposition 3.1);
-the smallest ball around a set of given diameter (Jung 1901†); bounds on eccentricities (Takes and Kosters 2013).
+*Borrowed.* A new H1 class needs an edge without a strictly closer third point (Smith and Kurlin 2024, Proposition 3.1). The engine uses the smallest ball around a set of given diameter (Jung 1901†) and bounds on eccentricities (Takes and Kosters 2013).
 
-*Related, and earlier in substance.* Virk (2018) gives the vanishing of H1 past twice the covering radius, and Attali, Lieutier
-and Salinas (2013), Theorem 7, the end in every degree with the constant of the ambient dimension; that these results cover
-M31 in those cases is a deduction made here. Koyama et al. stop when all births have died. The algorithm that finds the
-enclosing radius from a few rows (M82) is Algorithm 1 of Dragan, Habib and Viennot (2018), stated there for graphs.
+*Related, and earlier in substance.* Virk (2018) shows that H1 vanishes past twice the covering radius. Theorem 7 of Attali, Lieutier and Salinas (2013) gives the end in every degree with the constant of the ambient dimension. I deduced here that those results cover M31 in those cases. Koyama et al. stop when all births have died. The engine finds the enclosing radius from a few rows (M82) with Algorithm 1 of Dragan, Habib and Viennot (2018). They state it for graphs.
 
-*Related: holos.* Version 0.10.0 (commit `1c10a72`, public since 16 December 2026) ends H1 by a cover of the bounding box in
-rounded arithmetic (`distances/point_cloud/cover.rs`). Its cover rules out new classes past the cutoff but not live ones, so the
-result is taken only if no class is left alive there. On matrices with a finite threshold it tries a cutoff whose longer edges must have a
-witness, and gives the trial up at the first edge whose search finds none; here the pass goes on to the longest pair without a
-witness. It uses nearly the same rounds for the radius of a point cloud (`forest.rs`), and ends H2 and H3 early from the links of the
-last edges (`reduce/cutoff.rs`). These overlap with the certified end, the trial prefix
-and the radius search of this engine. They were developed apart as far as can be seen, and holos was public first.
+*Related (holos).* Version 0.10.0 (commit `1c10a72`, public since 16 December 2026) uses a cover of the bounding box in rounded arithmetic to end H1 (`distances/point_cloud/cover.rs`). The cover rules out new classes past the cutoff. It does not rule out that a live class goes on past it. So holos accepts the result only if no class is still alive at the cutoff. On matrices with a finite threshold, holos tries a cutoff that requires a witness for each longer edge. It drops the trial at the first edge whose search finds none. The pass here continues to the longest pair without a witness. holos uses nearly the same rounds to find the radius of a point cloud (`forest.rs`). It also uses the links of the last edges to end H2 and H3 early (`reduce/cutoff.rs`). This overlaps with the engine's certified end, trial prefix and radius search. As far as I can tell, the two projects developed these parts separately. holos was public first.
 
-*Not identified.* The constant for the degrees from 2 up to below the ambient dimension and that it is sharp (M31, M32); going
-on from a failed trial, in order, only to the longest pair without a witness.
+*Not identified.* For degrees from 2 up to but below the ambient dimension, I found no equivalent of the constant or of the result that it is sharp (M31, M32). I also found none for continuing in order after a failed trial only as far as the longest pair without a witness.
 
 ## Skipping and writing down whole stars
 
-*Borrowed.* Dominated edges (Boissonnat and Pritam 2020); strong collapse (Barmak and Minian 2012); carrying annotations
-across a simplicial map (Dey, Fan and Wang 2014).
+*Borrowed.* The engine uses dominated edges (Boissonnat and Pritam 2020) and strong collapse (Barmak and Minian 2012). It carries annotations across a simplicial map (Dey, Fan and Wang 2014).
 
-*Related, and earlier in substance.* The homology of adding one edge is that of its link, shifted (Adamaszek 2012; Pritam
-2026). An edge with a dismantlable common neighbourhood may be deleted (Boulet, Fieux and Jouve 2010; Ivashchenko 1994†).
-Perseus never enumerates the simplices of an edge whose link is a cone; its results at H3 were the reason to look at whole
-stars here. **The rule that writes down the sets of a dismantled star (M17, M46, and M16 in the case the engine uses) is rule 3
-of Bertrand and Najman, *Morse frames* (2024).** Nearby algebra is in Rubio and Sergeraert (2013), Kozlov (2005), Mischaikow and
-Nanda (2013), Maria and Schreiber (2018) and González-Díaz et al. (2006). holos carries one or two H2 cocycles past edges with
-a connected link by zero, which is the guard of M11 at K = 2 for one cocycle.
+*Related, and earlier in substance.* The homology of adding one edge is the shifted homology of its link (Adamaszek 2012 and Pritam 2026). An edge with a dismantlable common neighbourhood can be deleted (Boulet, Fieux and Jouve 2010, and Ivashchenko 1994†). Perseus never lists the simplices of an edge whose link is a cone. Its H3 results led me to look at whole stars. **The rule for writing down the sets of a dismantled star (M17, M46, and M16 in the case the engine uses) is rule 3 of Bertrand and Najman, *Morse frames* (2024).** Related algebra appears in Rubio and Sergeraert (2013), Kozlov (2005), Mischaikow and Nanda (2013), Maria and Schreiber (2018) and González-Díaz et al. (2006). holos carries one or two H2 cocycles past edges with a connected link by zero. For one cocycle, this is the guard of M11 at K = 2.
 
-*Not identified.* The guards for all live sets at once and the skip they allow in a homology reduction (M10 to M13); what active
-enumeration must do after a star is written down (M19); which simplices then have to be visited (M47).
+*Not identified.* I found no equivalent for the guards that cover all live sets at once and the skip they allow in a homology reduction (M10 to M13). I also found none for what active enumeration must do after the engine writes down a star (M19) or which simplices it must visit after that (M47).
 
 ## Withheld edges
 
-*Borrowed.* Letting an edge wait (Boissonnat and Pritam 2020).
+*Borrowed.* The engine can let an edge wait (Boissonnat and Pritam 2020).
 
-*Related.* The forward sweep and its invariant are in the same paper, with cones as the certificate, and in the code of
-giotto-ph's collapser. Perseus gives up its edge collapse when too small a share of the edges goes (`collapse.hpp`); here the sweep
-gives up when more edges come back than stay out. Glisse and Pritam (2022) sweep backwards. Pritam (2026), Theorem 3.4, shows when an edge may arrive
-later. The local tests of M86 are cases of moves in Dochtermann and Matsushita (2025).
+*Related.* The same paper and the code of giotto-ph's collapser have the forward sweep and its invariant, with cones as the certificate. Perseus gives up on edge collapse when it removes too small a share of the edges (`collapse.hpp`). The sweep here gives up when more edges come back than stay out. Glisse and Pritam (2022) sweep backwards. Theorem 3.4 of Pritam (2026) shows when an edge may arrive later. The local tests of M86 are cases of moves in Dochtermann and Matsushita (2025).
 
-*Not identified.* The forward sweep with a dismantled link as the certificate, kept true by two local tests.
+*Not identified.* I found no equivalent for a forward sweep that uses a dismantled link as the certificate and uses two local tests to maintain the invariant.
 
 ## Masks
 
-*Borrowed.* Apparent pairs (Bauer 2021) and RedZeD's criterion that a simplex with only inactive facets changes nothing.
+*Borrowed.* The engine uses apparent pairs (Bauer 2021). It also uses RedZeD's criterion that a simplex with only inactive facets changes nothing.
 
-*Related.* Perseus tests words of common neighbours against live edges, one degree lower. holos remakes a word of candidates
-after each update and removes apparent pairs a word at a time. Ripser++ (Zhang, Xiao and Wang 2020) and giotto-ph find apparent
-pairs in bulk with threads.
+*Related.* Perseus tests words of common neighbours against live edges one degree lower. holos rebuilds a word of candidates after each update. It removes apparent pairs a word at a time. Ripser++ (Zhang, Xiao and Wang 2020) and giotto-ph use threads to find apparent pairs in bulk.
 
-*Not identified.* Whole words of sibling simplices tested against planes of live sets (M21 to M25, M48, M52).
+*Not identified.* I found no equivalent for testing whole words of sibling simplices against planes of live sets (M21 to M25, M48, M52).
 
 ## H1 on class planes, and bands of edges
 
-*Borrowed.* The relation between the sets of a triangle's sides (RedZeD).
+*Borrowed.* The relation between the sets of a triangle's sides comes from RedZeD.
 
-*Related, and earlier in substance.* One cocycle for each live class is in de Silva and Vejdemo-Johansson (2009) and in
-Algorithm 3 of de Silva, Morozov and Vejdemo-Johansson (2011). **A symmetric bit matrix for each live class, the test of 64
-triangles by two rows, and ending one class at a time (M59, M60) are in holos 0.10.0, up to 64 points.** Annotations packed in
-words are in Boissonnat, Dey and Maria (2012). That an edge with a settled triangle changes nothing is step 2 of RedZeD's section
-3. Sorting only what matters is common practice (Ripser; Filter-Kruskal, Osipov, Sanders and Singler 2009).
+*Related, and earlier in substance.* De Silva and Vejdemo-Johansson (2009) use one cocycle for each live class, as does Algorithm 3 of de Silva, Morozov and Vejdemo-Johansson (2011). **For up to 64 points, holos 0.10.0 uses a symmetric bit matrix for each live class, tests 64 triangles with two rows, and ends one class at a time (M59, M60).** Boissonnat, Dey and Maria (2012) pack annotations in words. Step 2 of RedZeD's section 3 says that an edge with a settled triangle changes nothing. Sorting only what matters is common practice, as in Ripser and Filter-Kruskal (Osipov, Sanders and Singler 2009).
 
-*Not identified.* The class planes laid over a stream past 64 points with their row sets and the way back to sets (M61, M62);
-edges of different lengths let in unsorted on the state of the reduction (M66 to M68).
+*Not identified.* I found no equivalent for using class planes over a stream past 64 points, with their row sets and the conversion back to sets (M61, M62). I also found none for using the state of the reduction to admit unsorted edges of different lengths (M66 to M68).
 
 ## Numbers
 
-*Borrowed.* A float32 length and an index in one word (Perseus, after 6.1.0); here the two end points take the place of the
-index (M64). Fast number parsing comes with the standard library.
+*Borrowed.* Perseus packs a float32 length and an index into one word (after 6.1.0). The engine puts the two end points in place of the index (M64). The standard library provides fast number parsing.
 
-*Related.* Float32 distance matrices (Ripser). holos sorts an edge as one number of 128 bits with the length above both ends, and above
-12 dimensions drops a pair past a threshold on the squared differences of its first coordinates (0.10.0). The partial sums of M42 are
-proved here but not used. Bounds first and exact values only where they decide are the float filters of
-Melquiond and Pion (2007) and Meyer and Pion (2008), and the VA-file of Weber, Schek and Blott (1998).
+*Related.* Ripser uses float32 distance matrices. holos 0.10.0 sorts an edge as one 128-bit number with the length above both ends. Above 12 dimensions, it drops a pair past a threshold on the squared differences of its first coordinates. M42 proves that such a partial sum is a lower bound, rounding included. The engine does not use it. The float filters of Melquiond and Pion (2007) and Meyer and Pion (2008) use bounds first. They compute exact values only when the bounds do not decide. The VA-file of Weber, Schek and Blott (1998) does the same.
 
-*Not identified.* A whole H1 stream run on integer squares whose bars equal those of the rounded lengths to the bit (M69 to M73).
+*Not identified.* I found no equivalent for running a whole H1 stream on integer squares and getting bars that match those from the rounded lengths bit for bit (M69 to M73).
 
 ## Examples in `math.md`
 
-M88, on two distant clusters, is known: Nagel and Reiner (2007), Proposition 6.2; Barmak (2010), Theorem 4.10; Chowdhury and Mémoli
-(2018), Theorem 3, for the maps. The argument behind M87 is a known technique (Har-Peled and Mendel 2005); its use for H1 was not
-identified elsewhere.
+The two-distant-cluster result in M88 is known from Proposition 6.2 of Nagel and Reiner (2007) and Theorem 4.10 of Barmak (2010). The maps are in Theorem 3 of Chowdhury and Mémoli (2018). The argument behind M87 uses a known technique (Har-Peled and Mendel 2005). I did not find its use for H1 elsewhere.
 
 ## Programs
 
@@ -172,11 +107,11 @@ identified elsewhere.
 | [holos](https://github.com/t0rsion/holos) | 0.10.0, `1c10a72` | Apache-2.0 or MIT | read; never run or timed here |
 | Ripser++, Ripserer.jl, flagser, MorseFrames | | | read in part |
 
-No code of these programs is included in this repository.
+This repository contains no code from these programs.
 
 ## Works cited
 
-The papers `math.md` cites for a single lemma are listed there, in section 12.
+Section 12 of `math.md` lists the papers it cites for a single lemma.
 
 - Adamaszek, *Splittings of independence complexes and the powers of cycles*, 2012, [arXiv 1106.6250](https://arxiv.org/abs/1106.6250).
 - Aggarwal, Periwal, *Dory*, 2021, [arXiv 2103.05608](https://arxiv.org/abs/2103.05608).

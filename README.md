@@ -1,27 +1,20 @@
 # PCPH
 
-PCPH computes Vietoris–Rips persistent homology of point clouds over ℤ₂. It is a single-threaded C++20 program and library that uses
-only the standard library. Given points, a distance matrix or a weighted graph, it returns the exact barcode of the flag filtration, up to
-the rounding of the distances, in every degree up to a chosen one.
+PCPH computes Vietoris–Rips persistent homology of point clouds over ℤ₂. It is a single-threaded C++20 program and library that uses only the standard library. It takes points, a distance matrix or a weighted graph. It returns the exact barcode of the flag filtration in every degree up to the one you choose, subject to rounding of the distances.
 
-It joins known methods, mainly cohomology with clearing and apparent pairs (Ripser) and active enumeration in homology (RedZeD), with a
-bounded stream of edges and several tests that skip simplices which cannot change the result. `docs/math.md` states and proves these tests,
-and `docs/reference.md` says which parts come from other work.
+PCPH mainly uses cohomology with clearing and apparent pairs (Ripser) and active enumeration in homology (RedZeD). It combines these methods with a bounded edge stream and tests that skip simplices that cannot change the result. `docs/math.md` states and proves the tests. `docs/reference.md` says which parts come from other work.
 
 ## Scope
 
-- Vietoris–Rips filtrations only. No alpha, Čech, cubical or witness complexes.
-- Coefficients in ℤ₂ only.
-- One thread.
-- Distances from points are Euclidean, in double precision. Other metrics go in as a distance matrix or an edge list.
-- Without a threshold, points and matrices end at the enclosing radius. Past it the complex is a cone, so no bar is lost. A graph keeps every edge
-  given, and pairs that are not listed never join.
+- PCPH supports only Vietoris–Rips filtrations. It does not support alpha, Čech, cubical or witness complexes.
+- It uses only ℤ₂ coefficients.
+- It runs on one thread.
+- It computes Euclidean distances from points in double precision. For other metrics, supply a distance matrix or an edge list.
+- Without a threshold, the filtration for points or a distance matrix ends at the enclosing radius. The complex is a cone beyond that radius, so stopping there loses no bars. A graph keeps every edge you give it. Pairs you leave out never join.
 
 ## Build
 
-PCPH needs CMake 3.21 and GCC with C++20. The tests also need Python 3.11, without any packages. It has been developed with GCC 15.2 (MSYS2
-UCRT64) on Windows 11, and the workflow in `.github/workflows/ci.yml` builds and tests it with GCC on Linux and Windows. Clang has not been tried, and
-MSVC does not take the options used.
+PCPH needs CMake 3.21 and GCC with C++20 support. The tests also need Python 3.11 and require no extra packages. I developed PCPH with GCC 15.2 (MSYS2 UCRT64) on Windows 11. The workflow in `.github/workflows/ci.yml` builds and tests it with GCC on Linux and Windows. Clang has not been tried. MSVC does not accept the options the build uses.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -29,10 +22,7 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-On Windows add `-G Ninja` or `-G "MinGW Makefiles"` to the first command, with `g++` on the path. One compiler process can take 1 GB, so choose the
-number of parallel jobs to fit the memory. `-DPCPH_BUILD_TESTS=OFF` builds only the program, library and example. The default build is tuned for the
-processor it runs on; `-DPCPH_NATIVE=OFF` leaves that out. The source compiles only where numbers are little-endian and `float` is a 32-bit IEEE 754
-number.
+On Windows, add `-G Ninja` or `-G "MinGW Makefiles"` to the first command. Make sure `g++` is on the path. One compiler process can take 1 GB, so choose the number of parallel jobs to fit your memory. `-DPCPH_BUILD_TESTS=OFF` builds only the program, library and example. By default, the build tunes PCPH for the processor it runs on. Use `-DPCPH_NATIVE=OFF` to turn off that tuning. The source compiles only on little-endian systems where `float` is a 32-bit IEEE 754 number.
 
 ## Command line
 
@@ -42,20 +32,19 @@ build/bin/ph_cli points.txt --maxdim 2
 
 | Option | Meaning |
 | --- | --- |
-| `--format points` | one point a line, coordinates separated by spaces or commas (default) |
-| `--format distance` | a lower triangular matrix, row by row, with or without the diagonal |
-| `--format binary` | the lower triangle without the diagonal as raw little-endian float32 |
-| `--format edges` | lines `u v length`, vertices numbered from 0 up to the largest named; pairs not listed are never joined |
-| `--maxdim N` | largest homology degree, 1 by default |
-| `--threshold T` | largest edge length |
-| `--weights FILE` | one weight ≥ 0 a line for each vertex: births move to 2w, edges to max(d + w(u) + w(v), 2w(u), 2w(v)); not for edge lists |
-| `--cycles` | also write a representative cycle for each H1 bar longer than 10⁻⁶ |
-| `--short-rings K` | with `--cycles`, for up to K infinite H1 bars, those born first, a cycle of fewest edges among the birth edge and the edges before it; the boundary engine ignores it |
-| `--memory MiB` | target for the working memory of the H1 pass of a point cloud, not a hard limit |
-| `--engine boundary` | plain boundary reduction, slow, used as a reference by the tests |
+| `--format points` | Use one point per line and separate coordinates with spaces or commas. This is the default. |
+| `--format distance` | Give the lower triangle row by row. The diagonal is optional. |
+| `--format binary` | Give the lower triangle without the diagonal as raw little-endian float32. |
+| `--format edges` | Give lines of the form `u v length`. Vertex numbers run from 0 to the largest one named. Pairs you leave out never join. |
+| `--maxdim N` | Set the largest homology degree. The default is 1. |
+| `--threshold T` | Set the largest edge length. |
+| `--weights FILE` | Give one weight ≥ 0 per line, one for each vertex. Births move to 2w. Edges move to max(d + w(u) + w(v), 2w(u), 2w(v)). This option does not apply to edge lists. |
+| `--cycles` | Also write a representative cycle for each H1 bar longer than 10⁻⁶. |
+| `--short-rings K` | With `--cycles`, take up to K infinite H1 bars in birth order, earliest first. For each, find a cycle with the fewest edges using the birth edge and the edges before it. The boundary engine ignores this option. |
+| `--memory MiB` | Set a working memory target for the H1 pass on a point cloud. The pass can exceed it. |
+| `--engine boundary` | Use plain boundary reduction. It is slow, and the tests use it as a reference. |
 
-The results go to the current directory: `all_intervals`, `useful_intervals` (without bars of length up to 10⁻⁶), `betti_numbers` at the threshold,
-`timings`, and `cycles` if asked for. An interval is written `H1 : (birth, death)` and is half open, with `inf` for a class that does not die.
+PCPH writes `all_intervals`, `useful_intervals`, `betti_numbers` and `timings` to the current directory. It leaves bars of length up to 10⁻⁶ out of `useful_intervals` and records Betti numbers at the threshold. It also writes `cycles` when you use `--cycles`. Each interval is half open and uses the form `H1 : (birth, death)`. A class that never dies has death `inf`.
 
 ## Library
 
@@ -74,33 +63,29 @@ int main()
 }
 ```
 
-`pcph::fromPoints`, `pcph::fromDistances` and `pcph::fromEdges` return the bars of positive length, sorted by degree, birth and death. The header
-`include/pcph/pcph.hpp` documents their inputs and errors. With CMake, use `add_subdirectory(PCPH)` or an installed copy with `find_package(pcph)`,
-and link `pcph::pcph`. The interface is experimental and may change. It does not return cycles yet.
+`pcph::fromPoints`, `pcph::fromDistances` and `pcph::fromEdges` return bars of positive length, sorted by degree, birth and death. See `include/pcph/pcph.hpp` for their inputs and errors. With CMake, use `add_subdirectory(PCPH)` or use `find_package(pcph)` with an installed copy. Then link `pcph::pcph`. The interface is experimental and may change. It does not return cycles yet.
 
 ## Tests
 
-`ctest` runs five suites:
+`ctest` runs five suites.
 
-- `library` and `cli`: the interfaces, their errors, and small results known by hand or from a plain reduction.
-- `slabs`: the edge stream, the spatial grid, the cutoff and the number reader against direct computations.
-- `theory`: the statements of `docs/math.md` on random small filtrations.
-- `differential`: builds that are each forced onto one path of the engine, all against the plain boundary reduction. Inputs include ties, duplicate
-  points, degenerate clouds, thresholds at an edge length, sparse and dense graphs, and degrees up to 12.
+- `library` and `cli` check the interfaces and their errors. They also check small results worked out by hand or found by plain reduction.
+- `slabs` checks the edge stream, spatial grid, cutoff and number reader against direct computations.
+- `theory` checks the statements in `docs/math.md` on small random filtrations.
+- `differential` forces each build onto one path through the engine and checks its results against plain boundary reduction. Inputs include ties, duplicate points, degenerate clouds, thresholds at an edge length, sparse and dense graphs, and degrees up to 12.
 
-All use fixed seeds. A random case that fails prints its seed and number. Longer runs, and a comparison with a Ripser you have built:
+All suites use fixed seeds. When a random case fails, the test prints its seed and number. The commands below run longer tests and compare PCPH with Ripser. Build and modify Ripser as described in `docs/benchmarks.md`.
 
 ```sh
 python tests/differential.py 500 2 --jobs 4 --ripser path/to/ripser
 python tests/theory.py 4000 2
 ```
 
-Agreement with the plain reduction is evidence on the inputs tried, not a proof that the program is correct.
+Agreement with plain reduction is evidence for the inputs tested. It is not a proof that the program is correct.
 
 ## Benchmarks
 
-One session of 22 December 2026 on this version: Ryzen 7 5700X, Windows 11, g++ 15.2, medians of three or five runs of a whole process, stopped past 8 GiB.
-Seconds, then peak memory in MiB:
+These results come from one session on 22 December 2026 with this version of PCPH. The machine had a Ryzen 7 5700X, Windows 11 and g++ 15.2. Each result is the median of three or five runs of the whole process. Runs that passed 8 GiB were stopped. Each cell gives seconds, then peak memory in MiB.
 
 | Input | PCPH | Perseus | RedZeD | Ripser |
 | --- | --- | --- | --- | --- |
@@ -112,34 +97,27 @@ Seconds, then peak memory in MiB:
 | 2,000 CIFAR-10 images, H1 | 0.334, 86.0 | 6.11, 138 | 0.148, 34.1 | not run |
 | HIV sequences, 1,088 points, H1 | 0.120, 29.4 | 0.637, 36.5 | 0.047, 13.9 | not run |
 
-RedZeD reads distances only and got them computed in advance, not timed. Of the 44 inputs in this session PCPH was fastest on 35, level with
-Perseus on 3, and slower than RedZeD on 6, all in H1. With one distance matrix for every program it was fastest on 22 of 23 and level on one.
-`docs/benchmarks.md` has every row, earlier sessions with GUDHI and giotto-ph, the timeouts and memory failures, and how to repeat them.
+RedZeD reads only distances. I computed them ahead of time and left that step out of the timing. Of the 44 inputs in this session, PCPH was fastest on 35 and level with Perseus on 3. RedZeD was faster on the other 6, all in H1. When every program used the same distance matrix, PCPH was fastest on 22 of 23 and level on one. `docs/benchmarks.md` has every row, including timeouts and memory failures. It also covers earlier sessions with GUDHI and giotto-ph and explains how to repeat the benchmarks.
 
 ## Limitations
 
-- The number of edges under the threshold decides the cost. From H2 up at the full radius, clouds on spheres or tori can take minutes and gigabytes.
-- `--memory` sizes the edge stream only. The state of the reduction is not bounded.
-- The certified early end uses coordinates and works in up to three dimensions. Elsewhere the H1 pass tries a shorter prefix or reads the
-  whole filtration.
-- Lengths from points are square roots of sums taken in double. Where a square falls below the smallest normal double, for differences under about
-  1.5·10⁻¹⁵⁴, digits are lost or the difference counts as zero. A length whose square overflows, past about 1.3·10¹⁵⁴, is refused.
-- Simplex indices are 64-bit. Inputs whose degree and size need more are refused.
+- The number of edges under the threshold determines the cost. At the full radius, clouds on spheres or tori can take minutes and gigabytes from H2 up.
+- `--memory` controls only the size of the edge stream. It sets no limit on the state of the reduction.
+- The certified early stop uses coordinates and works in up to three dimensions. In other cases, the H1 pass tries a shorter prefix or reads the whole filtration.
+- PCPH computes lengths from points by taking square roots of sums computed in double precision. When a squared difference falls below the smallest normal double, for differences under about 1.5·10⁻¹⁵⁴, the calculation can lose digits or treat the difference as zero. PCPH rejects a length if its square overflows, past about 1.3·10¹⁵⁴.
+- Simplex indices are 64-bit. PCPH rejects inputs whose degree and size require more bits.
 - The proofs in `docs/math.md` have not been peer reviewed.
 
 ## Documentation
 
-- `docs/math.md`: definitions, theorems and proofs, with their status.
-- `docs/learning.md`: decisions, lessons and rejected approaches.
-- `docs/reference.md`: sources and overlaps with other work.
-- `docs/benchmarks.md`: full tables, method and reproduction.
-
-The commit history was condensed from an earlier private repository. Its commits are snapshots of real stages with their original dates.
+- `docs/math.md` gives the definitions, theorems and proofs, with their status.
+- `docs/learning.md` records decisions, lessons and approaches I ruled out.
+- `docs/reference.md` lists sources and explains where PCPH overlaps with other work.
+- `docs/benchmarks.md` gives the full tables, explains the method and shows how to repeat the benchmarks.
 
 ## Contributing
 
-Bug reports and reproducible benchmark findings are welcome through GitHub Issues. External code pull requests are paused while the implementation is
-audited and the interface settles. Contribution guidelines will follow when they open.
+Use GitHub Issues to report bugs or share reproducible benchmark findings. External code pull requests are paused while the implementation is audited and the interface settles. Contribution guidelines will follow when external code pull requests open.
 
 ## License
 
@@ -149,8 +127,7 @@ Copyright (c) 2026 Arithro Choudhury
 
 ## Citation
 
-If you use PCPH in research, please cite it. If you cite benchmark results from this repository, please cite the software as well. GitHub's "Cite this
-repository" gives the entry from `CITATION.cff`. This is a request and adds no condition to the license.
+If you use PCPH in research, please cite it. If you cite benchmark results from this repository, please cite the software as well. GitHub's "Cite this repository" gives the entry from `CITATION.cff`. This is a request and adds no condition to the license.
 
 ```bibtex
 @software{choudhury2026pcph,
