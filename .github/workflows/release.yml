@@ -9,6 +9,8 @@ permissions:
 
 jobs:
   test:
+    # a new tag only, never one that was moved
+    if: ${{ github.event.created }}
     uses: ./.github/workflows/ci.yml
 
   publish:
@@ -17,13 +19,23 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ github.ref }}
-          fetch-depth: 0
-      # the checkout replaces an annotated tag by its commit, so the tag is fetched again
-      - run: git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-      # the notes are the message of the annotated tag
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "PCPH $GITHUB_REF_NAME" --notes-file <(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")
+          ref: ${{ github.sha }}
+      - name: publish the tested commit with the message of its tag
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="refs/tags/$GITHUB_REF_NAME"
+          git fetch --no-tags --depth=1 origin "+$tag:$tag"
+          if [[ "$(git cat-file -t "$tag")" != tag ]]; then
+            echo "::error::release tags must be annotated"
+            exit 1
+          fi
+          if [[ "$(git rev-parse "$tag^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "::error::the tag does not name the tested commit"
+            exit 1
+          fi
+          git for-each-ref --format='%(contents)' "$tag" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "PCPH $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
