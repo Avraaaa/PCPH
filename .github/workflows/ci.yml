@@ -28,6 +28,21 @@ jobs:
       - run: cmake --build build --parallel 3
       - run: ctest --test-dir build --output-on-failure --parallel 2
 
+  # the commands of the readme as they stand, tuned for the processor
+  readme:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - run: sudo apt update && sudo apt install -y git build-essential cmake python3
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPCPH_BUILD_TESTS=OFF
+      - run: cmake --build build --parallel 2
+      - run: |
+          printf '0 0\n1 0\n1 1\n0 1\n' > square.txt
+          build/bin/ph_cli square.txt
+          cat all_intervals
+          test "$(tail -n 1 all_intervals)" = "H1 : (1, 1.4142135623730951)"
+
   windows:
     runs-on: windows-2022
     timeout-minutes: 120
