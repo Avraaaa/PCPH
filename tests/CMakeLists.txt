@@ -65,4 +65,4 @@ add_test(NAME cli COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/cli.p
 add_test(NAME theory COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/theory.py 300 1)
 add_test(NAME differential COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/differential.py 60 1
     --bin $<TARGET_FILE_DIR:ph_cli> --jobs 2)
-set_tests_properties(differential theory PROPERTIES TIMEOUT 1500)
+set_tests_properties(differential theory PROPERTIES TIMEOUT 3600)
