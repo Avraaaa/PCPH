@@ -91,7 +91,7 @@ def components(adj, C):
         out.append(c); C &= ~c
     return out
 
-MUTANTS = 'acyclic guard connected witness row cover rank install stale part hole missing flags apex project summary passed renumber single zero early active unwitnessed rows oneend half noresidual strict lower centre'.split()
+MUTANTS = 'acyclic guard connected witness row cover rank install stale part hole missing flags apex project summary passed renumber single zero early active unwitnessed rows oneend half noresidual strict lower centre oldest elder below piece swapped spans stay dominated isolated'.split()
 count = {}
 def tick(name, ok=True, info=None):
     c = count.setdefault(name, [0, 0]); c[0] += 1
@@ -674,10 +674,194 @@ def check_ranges(rng):
     key = lambda p: (p[1], p[0]); order = sorted(fast, key=lambda p: (fast[p], edge[p], key(p)))
     tick('M73 the edges in order, with their lengths', [(p, edge[p]) for p in order] == [(p, length[p]) for p in sorted((p for p in pairs if length[p] <= limit), key=lambda p: (length[p], key(p)))], (cloud, limit))
 
+def reduce_columns(cols, rng=None):
+    """left to right, on bit masks; with rng, columns with other pivots are added on the way too. Returns the reduced columns"""
+    low = {}; out = []
+    for c in cols:
+        if rng and out and rng.random() < 0.5: c ^= rng.choice(out)
+        while c and c.bit_length() in low: c ^= low[c.bit_length()]
+        if c: low[c.bit_length()] = c
+        out.append(c)
+    return out
+
+def dimension(rows):
+    return sum(map(bool, reduce_columns(rows)))
+
+def flag_filtration(n, value, top, tie):
+    """the simplices up to dimension top as masks, faces first, by length; value holds births at (v, v)"""
+    length = lambda s: max(value[a][b] for a in s for b in s)
+    seq = sorted((s for k in range(1, top + 2) for s in itertools.combinations(range(n), k)), key=lambda s: (length(s), len(s), tie(s)))
+    pos = {s: i for i, s in enumerate(seq)}
+    return seq, [length(s) for s in seq], [sum(1 << pos[f] for f in itertools.combinations(s, len(s) - 1)) if len(s) > 1 else 0 for s in seq]
+
+def pairs_of(reduced): return {(c.bit_length() - 1, j) for j, c in enumerate(reduced) if c}
+
+def bars_of(seq, at, pairs, top):
+    """the bars of positive length below degree top, those that end and those that do not"""
+    dead = {a for p in pairs for a in p}
+    return (sorted((len(seq[i]) - 1, at[i], at[j]) for i, j in pairs if at[i] < at[j]),
+            sorted((len(s) - 1, at[i]) for i, s in enumerate(seq) if i not in dead and len(s) <= top))
+
+def check_foundations(rng):
+    """section 13 of docs/math.md, M74 to M88"""
+    n = rng.randint(3, 6); top = 3; levels = rng.choice([2, 4, 30])
+    birth = [rng.randint(0, 2) if rng.random() < 0.5 else 0 for _ in range(n)]
+    value = [[0] * n for _ in range(n)]
+    for a in range(n):
+        value[a][a] = birth[a]
+        for b in range(a): value[a][b] = value[b][a] = max(rng.randint(1, levels), birth[a], birth[b])
+    one, two = {}, {}
+    seq, at, cols = flag_filtration(n, value, top, lambda s: one.setdefault(s, rng.random()))
+    red = reduce_columns(cols); pairs = pairs_of(red); m = len(seq); full = bars_of(seq, at, pairs, top)
+    tick('M74 the pairs of any reduction', pairs == pairs_of(reduce_columns(cols, rng)))
+    # M74 (b) from ranks alone: cycles of the first a from the kernel, boundaries of the first b
+    a = rng.randint(1, m); b = rng.randint(a, m); p = rng.randint(0, top - 1); low = {}; cycles = []
+    for j in range(a):
+        if len(seq[j]) != p + 1: continue
+        c, v = cols[j], 1 << j
+        while c and c.bit_length() in low: q = low[c.bit_length()]; c ^= q[0]; v ^= q[1]
+        if c: low[c.bit_length()] = c, v
+        else: cycles.append(v)
+    bounds = [cols[j] for j in range(b) if len(seq[j]) == p + 2]; image = dimension(bounds + cycles) - dimension(bounds)
+    tick('M74 the image of the homology', image == sum(1 for i in range(a) if len(seq[i]) == p + 1 and not red[i] and not any(x == i and j < b for x, j in pairs)))
+    other = flag_filtration(n, value, top, lambda s: two.setdefault(s, rng.random()))
+    tick('M75 another order of the ties', full == bars_of(other[0], other[1], pairs_of(reduce_columns(other[2])), top))
+    tick('M76 clearing', all(not red[i] for i, _ in pairs) and not {j for _, j in pairs} & {i for i, _ in pairs})
+    turned = [sum(1 << m - 1 - j for j in range(m) if cols[j] >> i & 1) for i in reversed(range(m))]
+    tick('M77 the pairs of cohomology', {(m - 1 - j, m - 1 - i) for i, j in pairs_of(reduce_columns(turned))} == pairs)
+    size = rng.randint(3, 8); k = rng.randint(1, size - 1); number = lambda s: sum(math.comb(v, i + 1) for i, v in enumerate(sorted(s)))
+    subsets = sorted(itertools.combinations(range(size), k), key=lambda s: s[::-1])
+    tick('M78 numbers of simplices', [number(s) for s in subsets] == list(range(math.comb(size, k))))
+    left, back = number(subsets[-1 - rng.randrange(len(subsets))]), []; code = left
+    for i in range(k, 0, -1): v = max(v for v in range(size) if math.comb(v, i) <= left); back.append(v); left -= math.comb(v, i)
+    tick('M78 back to the vertices', left == 0 and tuple(back[::-1]) == subsets[code])
+    s = rng.choice(subsets); w = rng.choice([v for v in range(size) if v not in s])
+    tick('M78 the number of a cofacet', number(s + (w,)) == sum(math.comb(v, i + 1) for i, v in enumerate(s) if v < w) + math.comb(w, sum(v < w for v in s) + 1) + sum(math.comb(v, i + 2) for i, v in enumerate(s) if v > w))
+    for j, c in enumerate(cols):
+        if c:
+            i = c.bit_length() - 1
+            if BAD == 'oldest' or not any(q >> i & 1 for q in cols[:j]): tick('M79 pairs without a reduction', (i, j) in pairs)
+    tick('M78 cofacets grow with the vertex', (lambda q: q == sorted(q))([number(s + (w,)) for w in range(size) if w not in s]))
+    for i in range(m):
+        t = next((j for j, c in enumerate(cols) if c >> i & 1), None)
+        if t is not None and not any(j == t and x > i for x, j in pairs): tick('M79 emergent pairs', (i, t) in pairs)
+    # M80: Kruskal with the elder rule
+    comp = list(range(n)); trees = loops = 0; ends = []; elder = lambda v: (birth[v], one[(v,)])
+    for i, s in enumerate(seq):
+        if len(s) == 2:
+            x, y = comp[s[0]], comp[s[1]]
+            if x == y: loops += 1; ok = not red[i]
+            else:
+                x, y = sorted((x, y), key=elder); trees += 1; ok = red[i] != 0
+                if BAD == 'elder': x, y = y, x
+                comp = [x if q == y else q for q in comp]
+                if birth[y] < at[i]: ends.append((0, birth[y], at[i]))
+            tick('M80 an edge joins or starts a class', ok)
+    tick('M80 the bars of degree 0', sorted(ends) == [q for q in full[0] if q[0] == 0] and trees == n - len(set(comp)) and sorted((0, birth[q]) for q in set(comp)) == [q for q in full[1] if q[0] == 0])
+    # M81: cut after the radius
+    R = min(max(row) for row in value); keep = [i for i in range(m) if (at[i] < R if BAD == 'below' else at[i] <= R)]
+    cut = bars_of([seq[i] for i in keep], [at[i] for i in keep], pairs_of(red[:len(keep)]), top)
+    tick('M81 cut after the enclosing radius', cut == full and len(cut[1]) == 1)
+    # M82
+    e = [max(value[i][j] for j in range(n) if j != i) for i in range(n)]; zero = lambda i, j: 0 if i == j else value[i][j]
+    low_, U, rounds = [0] * n, math.inf, 0
+    while min(low_) < U:
+        i = low_.index(min(low_)); U = min(U, e[i]); f = max(range(n), key=lambda j: (zero(i, j), -j)); rounds += 1
+        low_ = [max(low_[j], zero(j, f)) for j in range(n)]
+        if rounds > n: break
+    tick('M82 the radius from a few rows', U == min(e) and rounds <= n)
+    # M83, M84: a box in pieces, and slices along each axis
+    d = rng.randint(1, 3); P = [[rng.random() * 3 for _ in range(d)] for _ in range(rng.randint(1, 8))]; cuts = rng.randint(1, 3)
+    if rng.random() < 0.05: d, P = 3, [[0.0, 0.0, 0.0], [0.75, 0.75, 2.0 ** 26]]  # the order of the sum shows in the last place
+    ends_ = [(min(q[k] for q in P), max(q[k] for q in P)) for k in range(d)]
+    edge = lambda k, c: ends_[k][1] if c == cuts else ends_[k][0] + (ends_[k][1] - ends_[k][0]) * c / cuts
+    pieces = list(itertools.product(range(cuts), repeat=d))
+    if BAD == 'piece': pieces = pieces[:-1] or pieces
+    cover = max(min(math.sqrt(sum(max(abs(w[k] - edge(k, c[k])), abs(w[k] - edge(k, c[k] + 1))) ** 2 for k in range(d))) for w in P) for c in pieces)
+    spots = [[rng.choice([lo, hi, lo + (hi - lo) * rng.random()]) for lo, hi in ends_] for _ in range(6)]
+    tick('M83 the cover of the box', all(min(math.dist(x, w) for w in P) <= cover * (1 + 1e-12) for x in spots))
+    wide = rng.randint(1, 4); slab = lambda k, x: min(wide - 1, int((x - ends_[k][0]) * (wide / ((ends_[k][1] - ends_[k][0]) or 1.0))))
+    gap, span = {}, {}
+    for k in range(d):
+        inside = {}
+        for q in P: inside.setdefault(slab(k, q[k]), []).append(q[k])
+        for c, xs in inside.items():
+            for c2, ys in inside.items():
+                if c2 >= c:
+                    t = k, c2 - c; g = min(ys) - max(xs) if c2 > c else 0.0
+                    gap[t] = min(gap.get(t, math.inf), g); span[t] = max(span.get(t, 0.0), max(ys) - min(xs))
+    for x, y in itertools.combinations(P, 2):
+        q = least = most = 0.0; away = [abs(slab(k, x[k]) - slab(k, y[k])) for k in range(d)]
+        for k in range(d): q += (x[k] - y[k]) ** 2
+        for k in reversed(range(d)) if BAD == 'swapped' else range(d): least += (span if BAD == 'spans' else gap)[k, away[k]] ** 2
+        for k in range(d): most += span[k, away[k]] ** 2
+        tick('M84 bounds of cells for the computed length', least <= q <= most)
+        if least == q or most == q: tick('   (M84: a bound that is attained)')
+    # M85: edges wait while their link is acyclic, checked anew after every insertion
+    edges = [s for s in seq if len(s) == 2]; rank = {s: r for r, s in enumerate(edges)}; adj = lambda E: [sum(1 << a + b - v for a, b in E if v in (a, b)) for v in range(n)]
+    def acyclic(E, s):
+        g = adj(E); link = g[s[0]] & g[s[1]]
+        return link != 0 and not any(reduced_betti(g, link, n))
+    inserted, waiting, when = [], [], {}
+    for r, s in enumerate(edges):
+        if acyclic(edges[:r], s): waiting.append(s); continue
+        inserted.append(s); when[s] = r; again = BAD != 'stay'
+        while again:
+            again = False
+            for w in sorted(waiting, key=rank.get):
+                if not acyclic([x for x in edges[:r + 1] if rank[x] < rank[w]] + [x for x in inserted if rank[x] > rank[w]], w):
+                    waiting.remove(w); inserted.append(w); when[w] = r; again = True; break
+    late = [[0] * n for _ in range(n)]; same = [[0] * n for _ in range(n)]; never = 10 ** 6
+    for x, y in edges:
+        same[x][y] = same[y][x] = rank[x, y] + 1; late[x][y] = late[y][x] = when.get((x, y), never) + 1
+    def bars_until(v):
+        q, t, c = flag_filtration(n, v, top, lambda s: one[s]); c = [x for x, y in zip(c, t) if y < never]; t = [y for y in t if y < never]
+        return bars_of(q[:len(t)], t, pairs_of(reduce_columns(c)), top)
+    tick('M85 bars with withheld edges', bars_until(late) == bars_until(same), (n, edges))
+    if waiting: tick('   (M85: an edge withheld to the end)')
+    if len(set(when.values())) < len(when): tick('   (M85: an edge that came back)')
+    # M86
+    size = rng.randint(2, 6); g = [0] * (size + 1)
+    for x, y in itertools.combinations(range(size), 2):
+        if rng.random() < 0.6: g[x] |= 1 << y; g[y] |= 1 << x
+    whole = (1 << size) - 1; cone = lambda M: M and (BAD == 'dominated' or any(M & ~g[c] == 1 << c for c in bits(M)))
+    if not any(reduced_betti(g, whole, size + 1)):
+        N = rng.randint(1, whole)
+        if cone(N):
+            h = [q | (1 << size if N >> v & 1 else 0) for v, q in enumerate(g)]; h[size] = N
+            tick('M86 a dominated vertex', not any(reduced_betti(h, whole | 1 << size, size + 1)))
+        x, y = rng.sample(range(size), 2)
+        if not g[x] >> y & 1 and cone(g[x] & g[y]):
+            h = g[:]; h[x] |= 1 << y; h[y] |= 1 << x; tick('M86 an edge whose link is a cone', not any(reduced_betti(h, whole, size + 1)))
+    # M87, M88: two clusters
+    p, q = rng.randint(2, 3), rng.randint(2, 3); N = p + q; cross = [[1 if (x < p) == (y < p) else 4 for y in range(N)] for x in range(N)]
+    cross[0][p] = cross[p][0] = 3
+    low_bars = lambda v: bars_of(*(lambda f: (f[0], f[1], pairs_of(reduce_columns(f[2]))))(flag_filtration(N, v, 2, lambda s: s)), 1)
+    ones = lambda v: [t for t in low_bars(v)[0] if t[0] == 1]; zeros = lambda v: [[t for t in part if t[0] == 0] for part in low_bars(v)]
+    before = ones(cross); ground = zeros(cross); x, y = rng.randint(1, p - 1), p + rng.randint(1, q - 1); cross[x][y] = cross[y][x] = 3
+    tick('M87 one hidden length', before == [] and ones(cross) == [(1, 3, 4)] and zeros(cross) == ground)
+    def join(C):
+        parts = [{x, y} for x, y in C]
+        while True:
+            hit = next(((u, w) for u, w in itertools.combinations(parts, 2) if u & w), None)
+            if not hit: return parts
+            parts = [u for u in parts if u is not hit[0] and u is not hit[1]] + [hit[0] | hit[1]]
+    for x in range(p):
+        for y in range(p, N): cross[x][y] = cross[y][x] = rng.randint(3, 7)
+    under = lambda r: [(x, y) for x in range(p) for y in range(p, N) if cross[x][y] <= r]
+    r = rng.randint(min(cross[x][y] for x in range(p) for y in range(p, N)), 7); r2 = rng.randint(r, 7)
+    hits = sum(any(u & w for u in join(under(r))) for w in join(under(r2)))
+    tick('M88 the maps between two lengths', sum(b <= r and c > r2 for _, b, c in ones(cross)) == hits - 1)
+    C = [(x, y) for x in range(p) for y in range(p, N) if rng.random() < 0.4]
+    if C:
+        g = [sum(1 << y for y in range(N) if x != y and ((x < p) == (y < p) or (min(x, y), max(x, y)) in C)) for x in range(N)]
+        parts = join(C); idle = N - len(set().union(*parts)) if BAD == 'isolated' else 0
+        tick('M88 two clusters', reduced_betti(g, (1 << N) - 1, 1)[2] == len(parts) - 1 + idle)
+
 if __name__ == '__main__':
     cases, seed = int(sys.argv[1]), int(sys.argv[2]); BAD = sys.argv[3] if len(sys.argv) > 3 else None
     if cases < 1 or BAD not in [None] + MUTANTS: sys.exit('cases must be positive, and a mutant one of: ' + ' '.join(MUTANTS))
-    rng = random.Random(seed); check_order(); planes = random.Random(seed + 1); loops = random.Random(seed + 2); floats = random.Random(seed + 3); packed = random.Random(seed + 4); bands = random.Random(seed + 5); wholes = random.Random(seed + 6)
+    rng = random.Random(seed); check_order(); planes = random.Random(seed + 1); loops = random.Random(seed + 2); floats = random.Random(seed + 3); packed = random.Random(seed + 4); bands = random.Random(seed + 5); wholes = random.Random(seed + 6); basics = random.Random(seed + 7)
     for i in range(cases):
         K = rng.randint(1, 6); n = rng.randint(4, 10 if K > 2 else 9); edges = order_edges(rng, n)
         edges = edges[:rng.randint(len(edges) // 2, len(edges))]
@@ -689,6 +873,7 @@ if __name__ == '__main__':
         if BAD in (None, 'single'): check_single(floats)
         if BAD in (None, 'zero'): check_packed(packed)
         if BAD in (None, 'half', 'noresidual', 'strict', 'lower', 'centre'): check_ranges(wholes)
+        if BAD in (None, 'oldest', 'elder', 'below', 'piece', 'swapped', 'spans', 'stay', 'dominated', 'isolated'): check_foundations(basics)
         if BAD in (None, 'missing', 'flags'): check_lazy(planes)
         if BAD in (None, 'apex'): check_apex(planes)
         if BAD in (None, 'project', 'summary', 'passed', 'renumber'):
