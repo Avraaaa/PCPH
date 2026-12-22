@@ -1,0 +1,19 @@
+# builds and run output
+/build*/
+/out/
+*.exe
+*.o
+*.obj
+*.pdb
+__pycache__/
+
+# other libraries and papers, kept locally
+/external/
+/papers/
+
+# files ph_cli writes into the current directory
+/all_intervals
+/useful_intervals
+/betti_numbers
+/timings
+/cycles
