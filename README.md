@@ -76,7 +76,7 @@ int main()
 
 `pcph::fromPoints`, `pcph::fromDistances` and `pcph::fromEdges` return the bars of positive length, sorted by degree, birth and death. The header
 `include/pcph/pcph.hpp` documents their inputs and errors. With CMake, use `add_subdirectory(PCPH)` or an installed copy with `find_package(pcph)`,
-and link `pcph::pcph`. The interface is experimental in 0.1.0 and is to be stabilised for 0.2.0. It does not return cycles yet.
+and link `pcph::pcph`. The interface is experimental and may change. It does not return cycles yet.
 
 ## Tests
 
@@ -139,7 +139,7 @@ The commit history was condensed from an earlier private repository. Its commits
 ## Contributing
 
 Bug reports and reproducible benchmark findings are welcome through GitHub Issues. External code pull requests are paused while the implementation is
-audited and the interface stabilised for 0.2.0. Contribution guidelines will follow when they open.
+audited and the interface settles. Contribution guidelines will follow when they open.
 
 ## License
 

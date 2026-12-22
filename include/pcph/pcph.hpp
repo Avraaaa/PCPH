@@ -5,7 +5,7 @@
 #include <vector>
 
 // persistent homology of vietoris-rips filtrations over z/2
-// experimental: names and signatures may change before v0.2.0
+// experimental: names and signatures may change
 namespace pcph
 {
 
