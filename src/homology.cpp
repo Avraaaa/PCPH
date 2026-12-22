@@ -540,7 +540,7 @@ private:
 #if defined(__cpp_lib_to_chars)
             // under mingw strtod took most of a run on clouds of 673 coordinates, ten times what from_chars takes
             // and what from_chars refuses, a leading plus or a value out of range, still goes to
-            // strtod, so every number reads to the same bits as before in the c locale and the default rounding,
+            // strtod, so every number reads to the bits strtod gives in the c locale and the default rounding,
             // which main never changes
             auto parsed = from_chars(next, last, value);
             if (parsed.ec == errc{})
@@ -1291,7 +1291,7 @@ public:
 #endif
     // the cuts of a cell on each axis for the cover radius: a piece's bound exceeds the true radius by at most
     // the piece's diagonal, a quarter of the cell's, and 4^3 pieces per cell keep the work at 64 bounds a
-    // candidate (section 1.16)
+    // candidate (math.md M83)
     static constexpr int PIECES = 4;
 
     // a grid only pays when the cells are many and the dimension low
@@ -1465,7 +1465,7 @@ public:
     // a length past which every edge (u, v) has a point w with (u, w) and (v, w) both strictly shorter, as the
     // engine computes them, or infinity: the point nearest the midpoint lies within the cover radius r of it,
     // so both are shorter once the edge is longer than 2 r, and the margins take in the rounding of every
-    // computed length (section 1.16); up to degree k >= 2 the end of section 1.21 instead, (r + 2 e) / (1 - J_k)
+    // computed length (math.md M7); up to degree k >= 2 the end of math.md M31 instead, (r + 2 e) / (1 - J_k)
     // with J_k the jung constant of a k-simplex rounded up, past which no class of degree k or less is alive
     // idea from: Jung (1901), the smallest ball around a set of given diameter
     double getCutoff(double threshold, int degree = 1) const
@@ -5148,7 +5148,7 @@ public:
     }
 
     // whether one of the first earlier neighbours of u or v, all taken before this pair, is strictly nearer
-    // than value to the other end too: then the pair closes a triangle with two shorter edges (section 1.16);
+    // than value to the other end too: then the pair closes a triangle with two shorter edges (math.md M7);
     // the nearest come first, and the first usually is one; reads counts the candidates read
     bool hasWitness(int u, int v, double value, size_t &reads) const
     {
@@ -8617,7 +8617,7 @@ public:
 #endif
 #endif
         // a cloud whose h1 pass ends at a certified length before the threshold, or before a bound of the enclosing
-        // radius when none is given, needs neither the radius nor a count of every edge (section 1.16); one too
+        // radius when none is given, needs neither the radius nor a count of every edge (math.md M31); one too
         // wide for that is certified once the count has checked every distance
         bool early = certifiable && PointGrid::isSafe(distances);
         if (early)
@@ -8631,7 +8631,7 @@ public:
                 return stream(nullopt, std::move(prefix));
             }
         }
-        // up to h_k with k >= 2 no class of degree k or less is alive past the end of section 1.21, so no edge past it
+        // up to h_k with k >= 2 no class of degree k or less is alive past the end of math.md M31, so no edge past it
         // is read and every bar is the same; the Betti numbers are counted at the end, where they are those of the
         // threshold or the radius
         int degree = min(options.max_dim, distances.size() - 1);
@@ -8825,7 +8825,7 @@ private:
         return withholding.isChanged();
     }
 
-    // a cloud asked for h2 or h3 has the end of section 1.21 when its grid bounds the cover, as for the h1 end, which
+    // a cloud asked for h2 or h3 has the end of math.md M31 when its grid bounds the cover, as for the h1 end, which
     // a run with cycles keeps out of too
     static bool hasHigherEnd(const PointDistances &distances, const Options &options, vector<Cycle> *cycles)
     {
@@ -8837,7 +8837,7 @@ private:
                PointGrid::isUseful(distances) && PointGrid::isSafe(distances);
     }
 
-    // past an end of section 1.21 the points are connected and no class of higher degree is alive, so a bar left
+    // past an end of math.md M31 the points are connected and no class of higher degree is alive, so a bar left
     // open means the cover or its rounding is wrong, and is refused rather than reported as infinite
     static vector<Interval> checkEnd(vector<Interval> intervals, bool ended)
     {
@@ -9156,7 +9156,7 @@ private:
                histogram.count < STREAM_EDGES;
     }
 
-    // the lengths a cloud with no certified end tries (section 1.16): from the end of the bucket by which about
+    // the lengths a cloud with no certified end tries (math.md M29): from the end of the bucket by which about
     // TRIAL_DEGREE edges a point are in, each TRIAL_GROWTH longer, below the threshold, while the edges up to it are
     // at most a TRIAL_SHARE of all, and their lists with a slab of them at most what would be held instead: the
     // plane and a slab of the stream, or past the ranks of a stream the edge list of the passes that do not stream
@@ -9219,7 +9219,7 @@ private:
     // held is what the caller keeps alive beside the distances, for the budget
     // a point cloud can end early: past the certified length cutoff, from the caller's grid, once no class is alive,
     // every edge closes a triangle with two earlier ones, so it neither joins two components nor leaves a cycle
-    // (section 1.16); the caller then counts only the prefix, the edges up to the certified end (or a fraction of
+    // (math.md M27); the caller then counts only the prefix, the edges up to the certified end (or a fraction of
     // it, in the tests), and the threshold is the radius bound until a resumed stream needs the radius itself
     template <class Distances, class Release>
     static vector<Interval> streamActive(Distances &distances, double &threshold,
@@ -9259,14 +9259,14 @@ private:
             cout << "Certified end at length " << cutoff << endl;
         }
         // with a cutoff, only the edges up to it are planned and filled, from the grid: no class is alive there
-        // (section 1.16), so nothing follows; should one be, the rest streams as without one
+        // (math.md M27), so nothing follows; should one be, the rest streams as without one
         double end = prefix ? cutoff * PREFIX_FRACTION : threshold;
         if (prefix)
         {
             cout << "Filtration done, took " << prefix->count << " edges up to length " << end << endl;
         }
         size_t first = prefix ? prefix->count : histogram->count;
-        // the lengths tried before the rest streams, and the end of the witness argument (section 1.16): the
+        // the lengths tried before the rest streams, and the end of the witness argument (math.md M29): the
         // certified end, or with none the threshold, past which nothing enters (or, at the enclosing radius,
         // every complex is a cone)
         vector<double> trials;
