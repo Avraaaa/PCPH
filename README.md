@@ -1,4 +1,4 @@
-# PCPH
+# PCPH: Persistent Homology of Point Clouds
 
 PCPH computes Vietoris–Rips persistent homology of point clouds over ℤ₂. It is a single-threaded C++20 program and library that uses only the standard library. It takes points, a distance matrix or a weighted graph. It returns the exact barcode of the flag filtration in every degree up to the one you choose, subject to rounding of the distances.
 
