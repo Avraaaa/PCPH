@@ -7,6 +7,7 @@ endif()
 
 option(PCPH_NATIVE "Optimise for the processor of this machine" ON)
 option(PCPH_STATIC "Link the programs statically" ${MINGW})
+option(PCPH_BUILD_TESTS "Build the tests and the checked builds they need" ${PROJECT_IS_TOP_LEVEL})
 option(PCPH_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 
 set(CMAKE_CXX_STANDARD 20)
@@ -43,6 +44,11 @@ target_link_libraries(pcph PRIVATE $<BUILD_INTERFACE:pcph_flags>)
 if(PCPH_BUILD_EXAMPLES)
     add_executable(example_circle examples/circle.cpp)
     target_link_libraries(example_circle PRIVATE pcph pcph_flags)
+endif()
+
+if(PCPH_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
 endif()
 
 include(GNUInstallDirs)

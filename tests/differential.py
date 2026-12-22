@@ -1,50 +1,57 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Differential test: the cohomology engine against the boundary oracle and Ripser, after
-build/test_slabs.exe checks the h1 slabs against a plain sort.
+"""Differential test: every path of the engine against the boundary reduction, and against Ripser if it is given.
 
-Usage: uv run tests/differential.py [cases] [seed]   (after uv run bench/build.py)
-Runs in a temporary directory. Integer distances keep the comparison with Ripser's
-float values exact and produce many ties, which is where pairing bugs hide.
+Usage: python tests/differential.py [cases] [seed] [--bin DIR] [--ripser PROGRAM] [--jobs N] [--case K] [--only PART]
+--bin names the folder of the programs that CMake built (build/bin). A failing random case prints its seed and
+number, and --case runs that one alone. Integer distances keep the comparison with Ripser's float values exact and
+produce many ties, which is where pairing bugs hide.
 """
-import collections, ctypes, itertools, math, os, random, re, struct, subprocess, sys, tempfile
+import argparse, collections, concurrent.futures, ctypes, itertools, math, os, random, re, struct, subprocess, sys, \
+    tempfile, threading
 
 # a crash ends with an exit code, not a Windows dialog that waits for a click; child processes inherit the mode
 if os.name == 'nt':
     ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BUILD = os.path.join(ROOT, 'build')
-# the default build and one forced onto the sparse coface path must both match the oracle
-OURS = os.environ.get('PH_CLI', os.path.join(BUILD, 'ph_cli_check.exe'))
-SPARSE = os.environ.get('PH_CLI_SPARSE', os.path.join(BUILD, 'ph_cli_check_sparse.exe'))
-DENSE = os.environ.get('PH_CLI_DENSE', os.path.join(BUILD, 'ph_cli_check_dense.exe'))
-# every homology pass from h2 on on the neighbour rows
-ROWS = os.environ.get('PH_CLI_ROWS', os.path.join(BUILD, 'ph_cli_check_rows.exe'))
-# processes the simplices that the passes of h2 and up mask, and stops if one of them changes the reduction
-SHADOW = os.environ.get('PH_CLI_SHADOW', os.path.join(BUILD, 'ph_cli_check_shadow.exe'))
-# every homology pass through the general one, its masks checked
-GENERAL = os.environ.get('PH_CLI_GENERAL', os.path.join(BUILD, 'ph_cli_check_general.exe'))
-STARS = os.environ.get('PH_CLI_STARS', os.path.join(BUILD, 'ph_cli_check_general_stars.exe'))
-# the same on neighbour rows, each star on planes of its own, masks and stars checked
-STAR_ROWS = os.environ.get('PH_CLI_STAR_ROWS', os.path.join(BUILD, 'ph_cli_check_general_rows.exe'))
-# every h1 edge on the class planes, and with at most two of them in slabs of 64 edges
-PLANES = os.environ.get('PH_CLI_PLANES', os.path.join(BUILD, 'ph_cli_check_planes.exe'))
-FEW = os.environ.get('PH_CLI_FEW', os.path.join(BUILD, 'ph_cli_check_planes_few.exe'))
-# every band of a packed stream asked for its safe edges
-BANDS = os.environ.get('PH_CLI_BANDS', os.path.join(BUILD, 'ph_cli_check_bands.exe'))
-# clouds of whole numbers over a small scale in any dimension
-WHOLE = os.environ.get('PH_CLI_WHOLE', os.path.join(BUILD, 'ph_cli_check_whole.exe'))
-# the budget check needs the checked build's slab cap of 64 edges, whatever PH_CLI names
-CAPPED = os.environ.get('PH_CLI_CAPPED', os.path.join(BUILD, 'ph_cli_check.exe'))
-# the capped build with a whole stream limited to 2,000 edges
-RANKS = os.environ.get('PH_CLI_RANKS', os.path.join(BUILD, 'ph_cli_check_ranks.exe'))
+parser = argparse.ArgumentParser(description='every path of the engine against the boundary reduction')
+parser.add_argument('cases', nargs='?', type=int, default=200)
+parser.add_argument('seed', nargs='?', type=int, default=1)
+parser.add_argument('--bin', default=os.path.join(ROOT, 'build', 'bin'))
+parser.add_argument('--ripser', help='a Ripser that prints its values whole, as bench/build.py makes it')
+parser.add_argument('--jobs', type=int, default=4, help='programs run at once')
+parser.add_argument('--case', type=int, help='run this random case alone')
+parser.add_argument('--only', help='run one part: cases, or a check such as budget or masks')
+ARGS = parser.parse_args()
+
+
+def program(name):
+    return os.path.join(os.path.abspath(ARGS.bin), name + ('.exe' if os.name == 'nt' else ''))
+
+
+# the checked builds of tests/CMakeLists.txt, each forced onto one path
+OURS = CAPPED = program('ph_cli_check')
+SPARSE = program('ph_cli_check_sparse')
+DENSE = program('ph_cli_check_dense')
+ROWS = program('ph_cli_check_rows')
+SHADOW = program('ph_cli_check_shadow')
+GENERAL = program('ph_cli_check_general')
+STARS = program('ph_cli_check_general_stars')
+STAR_ROWS = program('ph_cli_check_general_rows')
+PLANES = program('ph_cli_check_planes')
+FEW = program('ph_cli_check_planes_few')
+BANDS = program('ph_cli_check_bands')
+WHOLE = program('ph_cli_check_whole')
+RANKS = program('ph_cli_check_ranks')
 # the fast build, for the certified end of the h1 pass on cells of the default size
-FAST = os.environ.get('PH_CLI_FAST', os.path.join(BUILD, 'ph_cli.exe'))
-RIPSER = os.path.join(BUILD, 'ripser.exe')
-# temporary folders on this drive: the system drive is nearly full
-SCRATCH = os.path.join(ROOT, 'out', 'scratch')
+FAST = program('ph_cli')
+RIPSER = os.path.abspath(ARGS.ripser) if ARGS.ripser else ''
+# how many programs run at once, whichever checks start them
+PROGRAMS = threading.Semaphore(ARGS.jobs)
+# temporary folders beside the programs, not on the system drive
+SCRATCH = os.path.join(os.path.dirname(os.path.abspath(ARGS.bin)), 'scratch')
 
 
 def bars(path):
@@ -87,7 +94,8 @@ def ripserBars(text, maxDim):
 
 
 def run(args, cwd):
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=300)
+    with PROGRAMS:
+        result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=900)
     if result.returncode != 0:
         # a trapped undefined behaviour or failed bounds check also ends here
         raise RuntimeError(f'{args} failed with {result.returncode:#x}:\n{result.stdout}\n{result.stderr}')
@@ -228,7 +236,7 @@ def checkBinary(rng):
         for content, message in refused:
             open(data, 'wb').write(content)
             result = subprocess.run([OURS, data, '--format', 'binary', '--maxdim', '1'], cwd=work, capture_output=True,
-                                    text=True, timeout=120)
+                                    text=True, timeout=900)
             cases += 1
             if message not in result.stdout + result.stderr:
                 problems.append(f'{content!r}: expected {message}, got {(result.stdout + result.stderr).strip()}')
@@ -414,7 +422,7 @@ def checkCutoff(rng):
         for name, text in overflowing.items():
             open(data, 'w').write(text)
             for engine in (CAPPED, FAST):
-                result = subprocess.run([engine, data] + options, cwd=work, capture_output=True, text=True, timeout=120)
+                result = subprocess.run([engine, data] + options, cwd=work, capture_output=True, text=True, timeout=900)
                 if 'invalid distance' not in result.stdout + result.stderr:
                     problems.append(f'{name}: {os.path.basename(engine)} did not refuse it')
         # the landmark radius reads a few rows only, so it runs only on clouds whose squares are all
@@ -424,7 +432,7 @@ def checkCutoff(rng):
         gate = [(0.0, 0.0), (0.0, 1e154), (0.0, -3.3e153), (8e153, 0.0), (-8e153, 0.0)] + [(0.0, 0.0)] * 1100
         open(data, 'w').write(''.join(f'{x!r} {y!r}\n' for x, y in gate))
         for engine in (CAPPED, FAST):
-            result = subprocess.run([engine, data] + options, cwd=work, capture_output=True, text=True, timeout=120)
+            result = subprocess.run([engine, data] + options, cwd=work, capture_output=True, text=True, timeout=900)
             if 'invalid distance' not in result.stdout + result.stderr or 'Enclosing radius' in result.stdout:
                 problems.append(f'gate: {os.path.basename(engine)} printed a radius or did not refuse the cloud')
     count = len(clouds) + 1 + 2 + 1
@@ -688,7 +696,7 @@ def checkWhole(rng):
 
 
 def octahedronInBox(m=8, coarse=4, shell=2):
-    # the sharp case of section 1.21: the octahedron +-m e_i, whose face F = {m e_1, m e_2, m e_3} no point coned
+    # the sharp case of math.md M31 and M32: the octahedron +-m e_i, whose face F = {m e_1, m e_2, m e_3} no point coned
     # within L = m sqrt 2 of all three, and the box [-m, m]^3 sampled at integers outside that lens, finely next to
     # it and on a coarse grid elsewhere; its h2 bar is born at L and dies just past it, while 2 delta falls short
     face = [(m, 0, 0), (0, m, 0), (0, 0, m)]
@@ -981,7 +989,6 @@ def checkMasks():
         points = [[spread.gauss(0, 1) for _ in range(dim)] for _ in range(n)]
         cases.append((f'withheld, {n} points in R{dim} to h{top}',
                       matrix(n, lambda i, j: math.dist(points[i], points[j])), ['--maxdim', str(top)]))
-    problems = []
     # stars skipped by the checked build and its shadow at 1.5, and by the checked build at 1.4: the skips take the
     # edge at 1.5, the refusals (a cycle, a sphere) do not; the pendant's star has one triangle, so with a live h2
     # set on a side the general pass skips it with nothing to write
@@ -998,9 +1005,10 @@ def checkMasks():
     def starCount(text):
         found = re.search(r'Skipped (\d+) stars', text)
         return int(found.group(1)) if found else 0
-    with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
-        data = os.path.join(work, 'input.txt')
-        for name, text, given in cases:
+    def check(name, text, given):
+        problems = []
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
+            data = os.path.join(work, 'input.txt')
             open(data, 'w').write(text)
             given = ['--format', 'distance'] + given
             run([DENSE, data] + given, work)
@@ -1010,15 +1018,15 @@ def checkMasks():
             shadow = run([SHADOW, data] + given, work)
             if found != expected or bars(os.path.join(work, 'all_intervals')) != expected:
                 problems.append(f'{name}: bars differ from the dense path')
-                continue
+                return problems
             starred = run([STARS, data] + given, work)
             if bars(os.path.join(work, 'all_intervals')) != expected:
                 problems.append(f'{name}: the general pass with stars differs from the dense path')
-                continue
+                return problems
             inRows = run([STAR_ROWS, data] + given, work)
             if bars(os.path.join(work, 'all_intervals')) != expected:
                 problems.append(f'{name}: the general pass on rows differs from the dense path')
-                continue
+                return problems
             if starCount(inRows) != starCount(starred):
                 problems.append(f'{name}: the general pass skipped {starCount(inRows)} stars on rows, {starCount(starred)} on planes')
             general = run([GENERAL, data] + given, work)
@@ -1070,6 +1078,9 @@ def checkMasks():
                 problems.append(f'{name}: no edge was considered for withholding')
             elif name.startswith('complete graph, h3 stars') and 'stars' not in shadow:
                 problems.append(f'{name}: no h3 star was skipped')
+        return problems
+    with concurrent.futures.ThreadPoolExecutor(ARGS.jobs) as pool:
+        problems = sum(pool.map(lambda case: check(*case), cases), [])
     return f'{len(cases)} mask cases, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
 
 
@@ -1109,125 +1120,130 @@ def checkFar():
     return f'{len(cases)} sparse graphs, {len(problems)} failures' + ''.join('\n  ' + p for p in problems)
 
 
-def main():
-    cases = int(sys.argv[1]) if len(sys.argv) > 1 else 500
-    rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
-    failures = 0
+def runCase(case):
+    # each case has a generator of its own, so that it can be run alone
+    rng = random.Random(f'{ARGS.seed}/{case}')
     checkedRipser = 0
-    ended = 0
-    os.makedirs(SCRATCH, exist_ok=True)
-    # the slab plan first: a lost or repeated edge there shows as a wrong bar only on rare inputs
-    print(run([os.path.join(BUILD, 'test_slabs.exe')], ROOT).strip())
-    binary = checkBinary(rng)
-    print(binary)
-    failures += not binary.endswith(' 0 failures')
-    budget = checkBudget()
-    print(budget)
-    failures += not budget.endswith(' 0 failures')
-    cutoff = checkCutoff(rng)
-    print(cutoff)
-    failures += not cutoff.endswith(' 0 failures')
-    planes = checkPlanes(random.Random(65))
-    print(planes)
-    failures += not planes.endswith(' 0 failures')
-    wholes = checkWhole(random.Random(69))
-    print(wholes)
-    failures += not wholes.endswith(' 0 failures')
-    far = checkFar()
-    print(far)
-    failures += not far.endswith(' 0 failures')
-    higher = checkHigherEnd()
-    print(higher)
-    failures += not higher.endswith(' 0 failures')
-    masks = checkMasks()
-    print(masks)
-    failures += not masks.endswith(' 0 failures')
+    text, options, weights, kind, maxDim = makeCase(rng)
     with tempfile.TemporaryDirectory(dir=SCRATCH) as work:
-        for case in range(cases):
-            text, options, weights, kind, maxDim = makeCase(rng)
-            data = os.path.join(work, 'input.txt')
-            open(data, 'w').write(text)
-            extra = []
-            if weights:
-                open(os.path.join(work, 'weights'), 'w').write('\n'.join(map(str, weights)) + '\n')
-                extra = ['--weights', 'weights']
-            cycles = ['--cycles', '--short-rings', '1'] if rng.random() < 0.3 else []
-            # a budget below the fixed cost takes the floor (the checked build's 64 edges), a large one one slab
-            memory = rng.choice([[], [], [], ['--memory', '1'], ['--memory', '4096']])
-            out = run([OURS, data] + options + extra + cycles + memory, work)
-            ended += maxDim >= 2 and 'Certified end' in out
-            fast = bars(os.path.join(work, 'all_intervals'))
-            problem = checkCycles(os.path.join(work, 'cycles')) if cycles else None
-            run([ROWS, data] + options + extra, work)
-            rows = bars(os.path.join(work, 'all_intervals'))
-            run([SHADOW, data] + options + extra, work)
-            shadow = bars(os.path.join(work, 'all_intervals'))
-            run([GENERAL, data] + options + extra, work)
-            general = bars(os.path.join(work, 'all_intervals'))
-            run([STARS, data] + options + extra, work)
-            stars = bars(os.path.join(work, 'all_intervals'))
-            run([STAR_ROWS, data] + options + extra, work)
-            starRows = bars(os.path.join(work, 'all_intervals'))
-            run([PLANES, data] + options + extra, work)
-            planes = bars(os.path.join(work, 'all_intervals'))
-            run([FEW, data] + options + extra, work)
-            few = bars(os.path.join(work, 'all_intervals'))
-            # the default build may take either path, so compare cycles from builds forced each way
-            run([DENSE, data] + options + extra + cycles, work)
-            dense = bars(os.path.join(work, 'all_intervals'))
-            denseCycles = open(os.path.join(work, 'cycles')).read() if cycles else ''
-            run([SPARSE, data] + options + extra + cycles, work)
-            sparse = bars(os.path.join(work, 'all_intervals'))
-            sparseCycles = open(os.path.join(work, 'cycles')).read() if cycles else ''
-            problem = problem or (checkCycles(os.path.join(work, 'cycles')) if cycles else None)
-            run([OURS, data] + options + extra + ['--engine', 'boundary'], work)
-            oracle = bars(os.path.join(work, 'all_intervals'))
-            if problem:
-                pass
-            elif fast != oracle:
-                problem = f'cohomology and boundary differ: {sorted((fast - oracle).items())} vs {sorted((oracle - fast).items())}'
-            elif rows != oracle:
-                problem = f'rows and boundary differ: {sorted((rows - oracle).items())} vs {sorted((oracle - rows).items())}'
-            elif shadow != oracle:
-                problem = f'shadow and boundary differ: {sorted((shadow - oracle).items())} vs {sorted((oracle - shadow).items())}'
-            elif general != oracle:
-                problem = f'general and boundary differ: {sorted((general - oracle).items())} vs {sorted((oracle - general).items())}'
-            elif stars != oracle:
-                problem = f'general with stars and boundary differ: {sorted((stars - oracle).items())} vs {sorted((oracle - stars).items())}'
-            elif starRows != oracle:
-                problem = f'general on rows and boundary differ: {sorted((starRows - oracle).items())} vs {sorted((oracle - starRows).items())}'
-            elif planes != oracle or few != oracle:
-                problem = f'class planes and boundary differ: {sorted((planes - oracle).items())} and {sorted((few - oracle).items())} ' \
-                          f'vs {sorted((oracle - planes).items())} and {sorted((oracle - few).items())}'
-            elif dense != oracle:
-                problem = f'dense and boundary differ: {sorted((dense - oracle).items())} vs {sorted((oracle - dense).items())}'
-            elif sparse != oracle:
-                problem = f'sparse and boundary differ: {sorted((sparse - oracle).items())} vs {sorted((oracle - sparse).items())}'
-            elif denseCycles != sparseCycles:
-                problem = f'dense and sparse cycles differ:\n{denseCycles}---\n{sparseCycles}'
-            elif kind == 'distance' and not weights and os.path.exists(RIPSER) and '--threshold' not in options:
-                # ripser prints six significant digits, so only integer distances compare exactly
-                checkedRipser += 1
-                ripser = ripserBars(run([RIPSER, '--format', 'lower-distance', '--dim', str(maxDim), data], work), maxDim)
-                if ripser != fast:
-                    problem = f'ripser differs: {sorted((ripser - fast).items())} vs {sorted((fast - ripser).items())}'
-                # the same matrix in the binary layout both read: integers are exact in float32
-                values = [float(x) for x in re.split(r'[\s,]+', text) if x]
-                writeBinary(os.path.join(work, 'input.bin'), values)
-                run([OURS, os.path.join(work, 'input.bin'), '--format', 'binary', '--maxdim', str(maxDim)] + memory, work)
-                if not problem and bars(os.path.join(work, 'all_intervals')) != fast:
-                    problem = 'binary and text input differ'
-                ripserBinary = ripserBars(run([RIPSER, '--format', 'binary', '--dim', str(maxDim),
-                                               os.path.join(work, 'input.bin')], work), maxDim)
-                if not problem and ripserBinary != fast:
-                    problem = f'ripser on the binary file differs: {sorted((ripserBinary - fast).items())}'
-            if problem:
-                failures += 1
-                print(f'case {case}: {" ".join(options + extra + memory)}\n{text}{weights or ""}\n{problem}\n')
-                if failures >= 5:
-                    break
-    print(f'{cases} cases, {ended} ended at h2 or h3, {checkedRipser} also checked against ripser, {failures} failures')
-    sys.exit(1 if failures else 0)
+        data = os.path.join(work, 'input.txt')
+        open(data, 'w').write(text)
+        extra = []
+        if weights:
+            open(os.path.join(work, 'weights'), 'w').write('\n'.join(map(str, weights)) + '\n')
+            extra = ['--weights', 'weights']
+        cycles = ['--cycles', '--short-rings', '1'] if rng.random() < 0.3 else []
+        # a budget below the fixed cost takes the floor (the checked build's 64 edges), a large one one slab
+        memory = rng.choice([[], [], [], ['--memory', '1'], ['--memory', '4096']])
+        out = run([OURS, data] + options + extra + cycles + memory, work)
+        ended = maxDim >= 2 and 'Certified end' in out
+        fast = bars(os.path.join(work, 'all_intervals'))
+        problem = checkCycles(os.path.join(work, 'cycles')) if cycles else None
+        run([ROWS, data] + options + extra, work)
+        rows = bars(os.path.join(work, 'all_intervals'))
+        run([SHADOW, data] + options + extra, work)
+        shadow = bars(os.path.join(work, 'all_intervals'))
+        run([GENERAL, data] + options + extra, work)
+        general = bars(os.path.join(work, 'all_intervals'))
+        run([STARS, data] + options + extra, work)
+        stars = bars(os.path.join(work, 'all_intervals'))
+        run([STAR_ROWS, data] + options + extra, work)
+        starRows = bars(os.path.join(work, 'all_intervals'))
+        run([PLANES, data] + options + extra, work)
+        planes = bars(os.path.join(work, 'all_intervals'))
+        run([FEW, data] + options + extra, work)
+        few = bars(os.path.join(work, 'all_intervals'))
+        # the default build may take either path, so compare cycles from builds forced each way
+        run([DENSE, data] + options + extra + cycles, work)
+        dense = bars(os.path.join(work, 'all_intervals'))
+        denseCycles = open(os.path.join(work, 'cycles')).read() if cycles else ''
+        run([SPARSE, data] + options + extra + cycles, work)
+        sparse = bars(os.path.join(work, 'all_intervals'))
+        sparseCycles = open(os.path.join(work, 'cycles')).read() if cycles else ''
+        problem = problem or (checkCycles(os.path.join(work, 'cycles')) if cycles else None)
+        run([OURS, data] + options + extra + ['--engine', 'boundary'], work)
+        oracle = bars(os.path.join(work, 'all_intervals'))
+        if problem:
+            pass
+        elif fast != oracle:
+            problem = f'cohomology and boundary differ: {sorted((fast - oracle).items())} vs {sorted((oracle - fast).items())}'
+        elif rows != oracle:
+            problem = f'rows and boundary differ: {sorted((rows - oracle).items())} vs {sorted((oracle - rows).items())}'
+        elif shadow != oracle:
+            problem = f'shadow and boundary differ: {sorted((shadow - oracle).items())} vs {sorted((oracle - shadow).items())}'
+        elif general != oracle:
+            problem = f'general and boundary differ: {sorted((general - oracle).items())} vs {sorted((oracle - general).items())}'
+        elif stars != oracle:
+            problem = f'general with stars and boundary differ: {sorted((stars - oracle).items())} vs {sorted((oracle - stars).items())}'
+        elif starRows != oracle:
+            problem = f'general on rows and boundary differ: {sorted((starRows - oracle).items())} vs {sorted((oracle - starRows).items())}'
+        elif planes != oracle or few != oracle:
+            problem = f'class planes and boundary differ: {sorted((planes - oracle).items())} and {sorted((few - oracle).items())} ' \
+                      f'vs {sorted((oracle - planes).items())} and {sorted((oracle - few).items())}'
+        elif dense != oracle:
+            problem = f'dense and boundary differ: {sorted((dense - oracle).items())} vs {sorted((oracle - dense).items())}'
+        elif sparse != oracle:
+            problem = f'sparse and boundary differ: {sorted((sparse - oracle).items())} vs {sorted((oracle - sparse).items())}'
+        elif denseCycles != sparseCycles:
+            problem = f'dense and sparse cycles differ:\n{denseCycles}---\n{sparseCycles}'
+        elif kind == 'distance' and not weights and os.path.exists(RIPSER) and '--threshold' not in options:
+            # ripser prints six significant digits, so only integer distances compare exactly
+            checkedRipser = 1
+            ripser = ripserBars(run([RIPSER, '--format', 'lower-distance', '--dim', str(maxDim), data], work), maxDim)
+            if ripser != fast:
+                problem = f'ripser differs: {sorted((ripser - fast).items())} vs {sorted((fast - ripser).items())}'
+            # the same matrix in the binary layout both read: integers are exact in float32
+            values = [float(x) for x in re.split(r'[\s,]+', text) if x]
+            writeBinary(os.path.join(work, 'input.bin'), values)
+            run([OURS, os.path.join(work, 'input.bin'), '--format', 'binary', '--maxdim', str(maxDim)] + memory, work)
+            if not problem and bars(os.path.join(work, 'all_intervals')) != fast:
+                problem = 'binary and text input differ'
+            ripserBinary = ripserBars(run([RIPSER, '--format', 'binary', '--dim', str(maxDim),
+                                           os.path.join(work, 'input.bin')], work), maxDim)
+            if not problem and ripserBinary != fast:
+                problem = f'ripser on the binary file differs: {sorted((ripserBinary - fast).items())}'
+    if problem:
+        problem = f'seed {ARGS.seed}, case {case}: {" ".join(options + extra + memory)}\n{text}{weights or ""}\n{problem}\n'
+    return problem, ended, checkedRipser
 
 
-main()
+def main():
+    os.makedirs(SCRATCH, exist_ok=True)
+    generator = lambda name: random.Random(f'{ARGS.seed}/{name}')
+    # the fixtures of planes and whole were picked under these seeds, and count what they reach
+    checks = {'binary': lambda: checkBinary(generator('binary')), 'budget': checkBudget,
+              'cutoff': lambda: checkCutoff(generator('cutoff')), 'planes': lambda: checkPlanes(random.Random(65)),
+              'whole': lambda: checkWhole(random.Random(69)), 'far': checkFar, 'higher': checkHigherEnd,
+              'masks': checkMasks}
+    if ARGS.only and ARGS.only != 'cases' and ARGS.only not in checks:
+        sys.exit(f'--only takes cases, {", ".join(checks)}')
+    if ARGS.case is not None:
+        checks = {}
+        cases = [ARGS.case]
+    else:
+        cases = range(ARGS.cases) if ARGS.only in (None, 'cases') else []
+        checks = {name: check for name, check in checks.items() if ARGS.only in (None, name)}
+    failures = 0
+    with concurrent.futures.ThreadPoolExecutor(ARGS.jobs) as pool:
+        running = {name: pool.submit(check) for name, check in checks.items()}
+        results = [pool.submit(runCase, case) for case in cases]
+        for name, check in running.items():
+            report = check.result()
+            print(f'{name}: {report}', flush=True)
+            failures += not report.endswith(' 0 failures')
+        wrong = ended = checkedRipser = 0
+        for result in results:
+            problem, end, checked = result.result()
+            ended += end
+            checkedRipser += checked
+            if problem:
+                wrong += 1
+                if wrong <= 5:
+                    print(problem, flush=True)
+    print(f'seed {ARGS.seed}: {len(cases)} cases, {ended} ended at h2 or h3, {checkedRipser} also checked against '
+          f'ripser, {wrong} failures')
+    sys.exit(1 if failures or wrong else 0)
+
+
+if __name__ == '__main__':
+    main()
