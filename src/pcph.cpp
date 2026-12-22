@@ -41,8 +41,9 @@ namespace pcph::engine
 {
 namespace
 {
-// hides std::cout from the engine, whose progress lines belong to the command line
-std::ostream cout(nullptr);
+// hides std::cout from the engine, whose progress lines belong to the command line; one for each thread, as even
+// a stream without a buffer changes its state
+thread_local std::ostream cout(nullptr);
 
 #include "homology.cpp"
 }
@@ -72,6 +73,15 @@ static engine::Options convert(const Options &options)
     converted.threshold = options.threshold;
     converted.memory_budget = options.memory_budget;
     return converted;
+}
+
+// the engine rounds a number of vertices up to whole words of 64 bits in int
+static void checkSize(std::size_t n)
+{
+    if (n > static_cast<std::size_t>(std::numeric_limits<int>::max()) - 64)
+    {
+        throw std::length_error("too many vertices");
+    }
 }
 
 static void checkDistance(double distance)
@@ -106,10 +116,7 @@ std::vector<Interval> fromPoints(const std::vector<std::vector<double>> &points,
     {
         throw std::invalid_argument("no points");
     }
-    if (points.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-    {
-        throw std::length_error("too many points");
-    }
+    checkSize(points.size());
 
     std::vector<engine::Point> cloud;
     cloud.reserve(points.size());
@@ -154,10 +161,7 @@ std::vector<Interval> fromDistances(const std::vector<double> &lowerTriangle, co
     {
         throw std::invalid_argument("expected a lower triangular distance matrix");
     }
-    if (row >= static_cast<std::size_t>(std::numeric_limits<int>::max()))
-    {
-        throw std::length_error("distance matrix too large");
-    }
+    checkSize(row + 1);
 
     engine::DistanceMatrix matrix(static_cast<int>(row) + 1);
     std::size_t next = 0;
@@ -182,6 +186,7 @@ std::vector<Interval> fromEdges(int numberOfVertices, const std::vector<Edge> &e
     {
         throw std::invalid_argument("invalid vertex count");
     }
+    checkSize(static_cast<std::size_t>(numberOfVertices));
 
     std::vector<engine::Edge> graph;
     graph.reserve(edges.size());
