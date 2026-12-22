@@ -14,13 +14,14 @@ and `docs/reference.md` says which parts come from other work.
 - Coefficients in ℤ₂ only.
 - One thread.
 - Distances from points are Euclidean, in double precision. Other metrics go in as a distance matrix or an edge list.
-- Without a threshold the filtration ends at the enclosing radius. Past it the complex is a cone, so no bar is lost.
+- Without a threshold, points and matrices end at the enclosing radius. Past it the complex is a cone, so no bar is lost. A graph keeps every edge
+  given, and pairs that are not listed never join.
 
 ## Build
 
-PCPH needs CMake 3.21 and a C++20 compiler. The tests also need Python 3.11, without any packages. It has been developed with GCC 15.2 (MSYS2
-UCRT64) on Windows 11. The workflow in
-`.github/workflows/ci.yml` builds and tests it with GCC on Linux and Windows.
+PCPH needs CMake 3.21 and GCC with C++20. The tests also need Python 3.11, without any packages. It has been developed with GCC 15.2 (MSYS2
+UCRT64) on Windows 11, and the workflow in `.github/workflows/ci.yml` builds and tests it with GCC on Linux and Windows. Clang has not been tried, and
+MSVC does not take the options used.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -30,7 +31,8 @@ ctest --test-dir build --output-on-failure
 
 On Windows add `-G Ninja` or `-G "MinGW Makefiles"` to the first command, with `g++` on the path. One compiler process can take 1 GB, so choose the
 number of parallel jobs to fit the memory. `-DPCPH_BUILD_TESTS=OFF` builds only the program, library and example. The default build is tuned for the
-processor it runs on; `-DPCPH_NATIVE=OFF` gives a portable one.
+processor it runs on; `-DPCPH_NATIVE=OFF` leaves that
+out. The binary format needs a little-endian machine.
 
 ## Command line
 
@@ -43,12 +45,12 @@ build/bin/ph_cli points.txt --maxdim 2
 | `--format points` | one point a line, coordinates separated by spaces or commas (default) |
 | `--format distance` | a lower triangular matrix, row by row, with or without the diagonal |
 | `--format binary` | the lower triangle without the diagonal as raw little-endian float32 |
-| `--format edges` | lines `u v length`, vertices numbered from 0; pairs not listed are never joined |
+| `--format edges` | lines `u v length`, vertices numbered from 0 up to the largest named; pairs not listed are never joined |
 | `--maxdim N` | largest homology degree, 1 by default |
 | `--threshold T` | largest edge length |
-| `--weights FILE` | a weight for each vertex: births move to 2w, edges to d + w(u) + w(v) |
-| `--cycles` | also write a representative cycle for each H1 bar |
-| `--short-rings K` | with `--cycles`, look for shorter cycles |
+| `--weights FILE` | one weight ≥ 0 a line for each vertex: births move to 2w, edges to max(d + w(u) + w(v), 2w(u), 2w(v)); not for edge lists |
+| `--cycles` | also write a representative cycle for each H1 bar longer than 10⁻⁶ |
+| `--short-rings K` | with `--cycles`, a cycle of fewest edges through the birth edge for the K infinite H1 bars born first |
 | `--memory MiB` | target for the working memory of the H1 pass of a point cloud, not a hard limit |
 | `--engine boundary` | plain boundary reduction, slow, used as a reference by the tests |
 
@@ -74,7 +76,7 @@ int main()
 
 `pcph::fromPoints`, `pcph::fromDistances` and `pcph::fromEdges` return the bars of positive length, sorted by degree, birth and death. The header
 `include/pcph/pcph.hpp` documents their inputs and errors. With CMake, use `add_subdirectory(PCPH)` or an installed copy with `find_package(pcph)`,
-and link `pcph::pcph`. The interface is experimental in 0.1.0 and will be stabilised for 0.2.0. It does not return cycles yet.
+and link `pcph::pcph`. The interface is experimental in 0.1.0 and is to be stabilised for 0.2.0. It does not return cycles yet.
 
 ## Tests
 
@@ -110,7 +112,7 @@ Seconds, then peak memory in MiB:
 | 2,000 CIFAR-10 images, H1 | 0.334, 86.0 | 6.11, 138 | 0.148, 34.1 | not run |
 | HIV sequences, 1,088 points, H1 | 0.120, 29.4 | 0.637, 36.5 | 0.047, 13.9 | not run |
 
-RedZeD reads distances only and got them computed in advance, not timed. Of the 44 inputs read as points, matrices or graphs in this session PCPH was fastest on 35, level with
+RedZeD reads distances only and got them computed in advance, not timed. Of the 44 inputs in this session PCPH was fastest on 35, level with
 Perseus on 3, and slower than RedZeD on 6, all in H1. With one distance matrix for every program it was fastest on 22 of 23 and level on one.
 `docs/benchmarks.md` has every row, earlier sessions with GUDHI and giotto-ph, the timeouts and memory failures, and how to repeat them.
 
@@ -120,6 +122,8 @@ Perseus on 3, and slower than RedZeD on 6, all in H1. With one distance matrix f
 - `--memory` sizes the edge stream only. The state of the reduction is not bounded.
 - The certified early end uses coordinates and works in up to three dimensions. Elsewhere the H1 pass tries a shorter prefix or reads the
   whole filtration.
+- Squares of coordinate differences are taken in double. Differences below about 10⁻¹⁵⁰ lose digits or count as zero, and those past about 10¹⁵⁰ are
+  refused.
 - Simplex indices are 64-bit. Inputs whose degree and size need more are refused.
 - The proofs in `docs/math.md` have not been peer reviewed.
 

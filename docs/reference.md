@@ -80,8 +80,11 @@ M31 in those cases is a deduction made here. Koyama et al. stop when all births 
 enclosing radius from a few rows (M82) is Algorithm 1 of Dragan, Habib and Viennot (2018), stated there for graphs.
 
 *Related: holos.* Version 0.10.0 (commit `1c10a72`, public since 16 December 2026) ends H1 by a cover of the bounding box in
-rounded arithmetic, tries a cutoff whose longer edges must have a witness, uses nearly the same rounds for the radius of a
-point cloud, and ends H2 and H3 early from the links of the last edges. These overlap with the certified end, the trial prefix
+rounded arithmetic (`distances/point_cloud/cover.rs`). Its cover rules out new classes past the cutoff but not live ones, so the
+result is taken only if no class is left alive there. On matrices with a finite threshold it tries a cutoff whose longer edges must have a
+witness, and gives the trial up at the first edge whose search finds none; here the pass goes on to the longest pair without a
+witness. It uses nearly the same rounds for the radius of a point cloud (`forest.rs`), and ends H2 and H3 early from the links of the
+last edges (`reduce/cutoff.rs`). These overlap with the certified end, the trial prefix
 and the radius search of this engine. They were developed apart as far as can be seen, and holos was public first.
 
 *Not identified.* The constant for the degrees from 2 up to below the ambient dimension and that it is sharp (M31, M32); going
@@ -108,7 +111,8 @@ enumeration must do after a star is written down (M19); which simplices then hav
 *Borrowed.* Letting an edge wait (Boissonnat and Pritam 2020).
 
 *Related.* The forward sweep and its invariant are in the same paper, with cones as the certificate, and in the code of
-giotto-ph's collapser. Glisse and Pritam (2022) sweep backwards. Pritam (2026), Theorem 3.4, shows when an edge may arrive
+giotto-ph's collapser. Perseus gives up its edge collapse when too small a share of the edges goes (`collapse.hpp`); here the sweep
+gives up when more edges come back than stay out. Glisse and Pritam (2022) sweep backwards. Pritam (2026), Theorem 3.4, shows when an edge may arrive
 later. The local tests of M86 are cases of moves in Dochtermann and Matsushita (2025).
 
 *Not identified.* The forward sweep with a dismantled link as the certificate, kept true by two local tests.
@@ -141,7 +145,9 @@ edges of different lengths let in unsorted on the state of the reduction (M66 to
 *Borrowed.* A float32 length and an index in one word (Perseus, after 6.1.0); here the two end points take the place of the
 index (M64). Fast number parsing comes with the standard library.
 
-*Related.* Float32 distance matrices (Ripser). Bounds first and exact values only where they decide are the float filters of
+*Related.* Float32 distance matrices (Ripser). holos sorts an edge as one number of 128 bits with the length above both ends, and above
+12 dimensions drops a pair past a threshold on the squared differences of its first coordinates (0.10.0). The partial sums of M42 are
+proved here but not used. Bounds first and exact values only where they decide are the float filters of
 Melquiond and Pion (2007) and Meyer and Pion (2008), and the VA-file of Weber, Schek and Blott (1998).
 
 *Not identified.* A whole H1 stream run on integer squares whose bars equal those of the rounded lengths to the bit (M69 to M73).
@@ -196,7 +202,7 @@ The papers `math.md` cites for a single lemma are listed there, in section 12.
 - de Silva, Vejdemo-Johansson, *Persistent cohomology and circular coordinates*, 2009, [arXiv 0905.4887](https://arxiv.org/abs/0905.4887).
 - Dey, Fan, Wang, *Computing topological persistence for simplicial maps*, 2014, [arXiv 1208.5018](https://arxiv.org/abs/1208.5018).
 - Dochtermann, Matsushita, *Simple homotopy of flag simplicial complexes and contractible contractions of graphs*, 2025, [arXiv 2312.10976](https://arxiv.org/abs/2312.10976).
-- Dragan, Habib, Viennot, *Revisiting radius, diameter, and all eccentricity computation in graphs through certificates*, 2018, [arXiv 1803.04660](https://arxiv.org/abs/1803.04660).
+- Dragan, Habib, Viennot, *Revisiting radius, diameter, and all eccentricity computation in graphs through certificates*, 2018, version 1, [arXiv 1803.04660v1](https://arxiv.org/abs/1803.04660v1). Later versions have another title and numbering.
 - Glisse, Pritam, *Swap, shift and trim to edge collapse a filtration*, 2022, [arXiv 2203.07022](https://arxiv.org/abs/2203.07022).
 - González-Díaz, Medrano, Sánchez-Peláez, Real, *Simplicial perturbation techniques and effective homology*, 2006.
 - Har-Peled, Mendel, *Fast construction of nets in low dimensional metrics and their applications*, 2005, [arXiv cs/0409057](https://arxiv.org/abs/cs/0409057).

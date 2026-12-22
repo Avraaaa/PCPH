@@ -22,10 +22,12 @@ The commits are those of this repository. Sessions A to C ran the same engine so
 - **Memory** is the highest peak working set of the runs, in MiB (written MB in the output of the script).
 - **Limits.** A run past the memory limit is stopped by the benchmark and written *memory*, one past the time limit *timeout*. *Not run* means that
   the peak was estimated past the limit from smaller inputs; it is no measurement.
-- **Same task.** Every program computes the same degrees over ℤ₂ with one thread. Without a threshold in the name of the input, all stop at the
-  enclosing radius. GUDHI and giotto-ph are given that radius, computed beforehand and not timed.
-- **Same bars.** The bars of every program are compared with those of this engine, exactly for its own builds and within the rounding of float32 for the
-  others. They agreed on every row, apart from a few very short bars that exist in only one of the two precisions.
+- **Same task.** Every program computes the same degrees over ℤ₂ with one thread. Every input is a point cloud or a distance matrix.
+  Without a threshold in the name of the input, all stop at the enclosing radius. GUDHI and giotto-ph are given that radius, computed beforehand and not timed.
+- **Same bars.** The script matches the bars of every program one to one with those of this engine. Two builds of this engine must agree exactly. For the
+  others the ends may differ by 2·10⁻⁵ of their value and a small absolute amount, also when all read one matrix.
+  From points, where some programs compute in float32, a bar shorter than that rounding may be missing on one side. "Same bars" below means that this
+  comparison passed on every run that finished. It says nothing about runs that did not.
 - **Python.** GUDHI and giotto-ph are Python modules. Their time includes starting Python; the time of their own call follows a slash.
 - **RedZeD reads distances only.** It is handed a float32 matrix that was computed beforehand and not timed, while the others start from the points. This
   favours RedZeD. The tables of its distance step and of one common matrix in session C correct for it.
@@ -49,7 +51,7 @@ holos was not run.
 Commit `e151100`; the release changes no source of the engine after it. Compared with Ripser, RedZeD and Perseus on the main suite, and with RedZeD and
 Perseus on the rest. The names are those `bench/run.py` prints. The seconds of RedZeD leave out the distances it was handed.
 
-Every program gave the same bars on every row. "Level" is a difference of at most 5% or 1 ms.
+Every run that finished gave the same bars. "Level" is a difference of at most 5% or 1 ms.
 
 | Inputs | Rows | PCPH fastest | Level | Lost |
 | --- | --- | --- | --- | --- |
@@ -152,11 +154,17 @@ minutes in session B belong to the stress tier, and nothing here says how the re
 | bunny 8171, H1 | **0.590**, **28.5** | 2.37, 1,194 | 2.39, 412 |
 | dragon 22998, H1 | **6.73**, **220** | not run | 28.6, 3,231 |
 
+The file of the dragon was missing when the tier first ran, so its row was measured in a second run right after, with the same programs and limits.
+Perseus was left out of that row because its estimated peak is past the limit. The real tier as published also holds the two larger scans, so the last
+command below runs longer than this session did.
+
 ## Sessions A and B: 14 December 2026
 
-These and session C describe an engine that is no longer current. They are kept because they are the only comparison with all five programs on every input.
+These and session C describe an engine that is no longer current. They are kept because they are the only comparison with all five programs. Not every program ran or finished on
+every input.
 
-Session A stopped after the rows below, when a run of Ripser under the 10 GiB limit left the machine short of memory. Session B continued with 8 GiB.
+Session A stopped after the rows below, when a run of Ripser grew towards the 10 GiB limit and left the machine short of memory. The log
+records that run as stopped at the limit, but the session was ended at the same time, so its cell is no clean failure of Ripser. Session B continued with 8 GiB.
 Results of up to 20% apart mean little in these sessions, as repeated runs of one program varied by that much.
 
 **Session A, main suite**
@@ -180,7 +188,7 @@ Results of up to 20% apart mean little in these sessions, as repeated runs of on
 | clusters R3 3,000, H≤2 | **0.501, 38.3** | 0.710, 161 | 75.5, 447 | 152, 63.7 | 14.6 / 13.3, 312 | 217 / 215, 332 |
 | swiss roll 2,000, H≤2 | **0.432, 59.3** | 11.9, 91.1 | 65.7, 300 | 152, 4,135 | 44.9 / 43.7, 280 | 227 / 225, 4,427 |
 | noisy circle R10 2,000, H1 | 2.39, **56.6** | 6.12, 87.0 | **0.810**, 66.7 | 36.2, 2,089 | 32.5 / 31.2, 3,075 | 34.2 / 32.8, 3,069 |
-| sphere S2 2,000, H≤2 | 1,762, 4,996 | not run | not run | stopped past 10 GiB | not run | not run |
+| sphere S2 2,000, H≤2 | 1,762, 4,996 | not run | not run | stopped near 10 GiB | not run | not run |
 
 **Session B, other shapes and degenerate inputs**
 
@@ -190,7 +198,7 @@ Results of up to 20% apart mean little in these sessions, as repeated runs of on
 | uniform R32 500, H≤2 | **0.102**, **9.3** | 2.42, 24.5 | 0.954, 27.5 | 3.14, 28.9 | 4.17 / 2.92, 179 | 5.92 / 4.57, 147 |
 | uniform R64 200, H≤3 | **0.262**, **9.3** | 1.34, 37.3 | 3.18, 182 | 4.75, 43.9 | 3.4 / 2.17, 132 | 10.9 / 9.53, 149 |
 | uniform R16 100, H≤4 | **0.012**, **5.6** | 0.014, **5.6** | 2.69, 321 | 3.11, 41.2 | 1.28 / 0.037, 104 | 8 / 6.66, 158 |
-| sphere S2 2,000, H≤2 | **1,762, 4,996** (session A) | memory | memory | stopped past 10 GiB (session A) | memory | memory |
+| sphere S2 2,000, H≤2 | **1,762, 4,996** (session A) | memory | memory | stopped near 10 GiB (session A) | memory | memory |
 | sphere S3 R4 600, H≤3 | 338, 2,719 | memory | memory | memory | memory | memory |
 | torus T3 R6 600, H≤3 | 92.8, 897 | memory | memory | memory | memory | memory |
 | sphere S4 R5 300, H≤4 | 532, 136 | timeout | memory | memory | timeout | memory |
@@ -224,7 +232,7 @@ Results of up to 20% apart mean little in these sessions, as repeated runs of on
 | Stanford bunny 8,171, H1 | **0.646**, **28.7** | 2.42, 1,194 | 2.42, 412 | 346, 1,514 | 61.4 / 60, 3,932 | 71 / 69.6, 3,752 |
 | Stanford dragon 22,998, H1 | **7.29**, **220** | not run | 27.1, 3,231 | timeout | memory | memory |
 | Stanford bunny 35,947, H1 | 10.9, 262 | not run | not run | not run | not run | not run |
-| Stanford dragon 100,250, H1 | 262, 2,358 | not run | not run | not run | not run | not run |
+| Stanford dragon 100,250, H1 | 262, 2,358 (session C) | not run | not run | not run | not run | not run |
 
 Some cells of Ripser, GUDHI and giotto-ph in the two tables of session B were measured the next night, with the same engine, limits and machine.
 
@@ -337,9 +345,12 @@ The benchmark script reads peak memory through the Windows API, so it runs on Wi
 ```sh
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4
 uv run bench/build.py ripser redzed perseus
+uv run bench/ml.py
+uv run bench/real.py
 uv run bench/run.py --engines ours,ripser,redzed,perseus
 uv run bench/run.py --ml --engines ours,redzed,perseus
 uv run bench/run.py --ml --matrix --engines ours,redzed,perseus
+uv run bench/run.py --real --engines ours,redzed,perseus
 ```
 
 `uv` installs the Python packages that each script names. Other tiers are `--stress`, `--real` and `--large`; `--only` picks rows and `--reps` sets the number

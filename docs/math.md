@@ -1407,7 +1407,7 @@ seed 2 gives no failure either.
 | M63: there and back, and the order, on finite floats ≥ 0 of any bits; a weighted length is kept | 8,000 pairs each; 5,383 of the weighted lengths are no float | `single`: they are taken to be |
 | M64: the order of two words against that of the edges, and back; lengths of any bits, zeros of both signs, vertices near 2¹⁶ | 16,000 pairs | `zero`: −0 keeps its bits |
 | M65 to M68, bars of degree 0 and 1 of runs that take the safe edges of a band first, with bands of random width | 12,162 bands; in 552 of them edges were safe while a class was alive, and in 56 by the marks of M68 | `active`: active edges forgotten; `unwitnessed`: edges with no empty witness forgotten; `early`: witnesses in G⁺; `rows` and `oneend`: the marks of M68 without one of its rules |
-| M71, the range around the length the engine computes, in doubles, fused or not; its ends rise with the square | 36,907 pairs | `half` (M71): one residual in place of two; `noresidual` (M71): none |
+| M71, the range around the length the engine computes, in doubles, fused or not; its ends rise with the square | 36,907 pairs; the ends in 4,000 filtrations | `half` (M71): one residual in place of two; `noresidual` (M71): none |
 | M72, the radius, to the bit | 4,000 clouds | `strict` (M72): the farthest pair not measured |
 | M73, the bucket, the order and the length of every edge as from the lengths; the bars themselves are compared by `tests/differential.py` | 4,000 clouds; 25,659 pairs placed without their length | `lower` (M73): the bucket of the lower end; `centre` (M73): the middle of the range in place of the length |
 | M74, the image of the homology against the pairs; the pairs of two reductions in different orders of adding | 4,000 filtrations, each | — |
@@ -1436,7 +1436,7 @@ seed 2 gives no failure either.
 - Ties are broken by rank before the comparison, so the tests see every rank as its own length.
 - M35 tries all orders of up to three triangles, and four random ones beyond.
 - For M40 only the sign of the difference is tried, not pairs computed in tiles; for M41 not the edges of a slab that
-  shares a bucket with its neighbour. Both are left to the tests of the code (`tests/slabs.cpp`).
+  shares a bucket with its neighbour. The engine uses neither, so no other test covers these two cases.
 - **No direct check**: M2, M8, M12, M21's list of minimal covers, M27, M29, M30, M32, M39, M43, M45, M47, M49
   (proofs only; M8, M12 and M32 are constructions).
 - **Checked in the engine instead**, for the masks and guards it has now: M11, M13 and M26 for H2 and H3 by its shadow

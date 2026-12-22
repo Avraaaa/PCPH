@@ -55,11 +55,12 @@ edges in sorted slabs of bounded size and generates each when it is needed.
 
 On points in a cube the last H1 class dies long before the enclosing radius. Past twice the covering radius of the bounding box every edge
 has a third point closer to both its ends, so nothing changes in H1 (M7, M31, M83). With the rounding of every length included this became a
-certified end: 64,000 points went from 323.9 to 20 s, and to 1.34 s once only that prefix was planned, held in lists and tested by
-lengths.
+certified end: 64,000 points went from 323.9 to 20 s, and to 1.96 s once only that prefix was planned, the count of all edges left out and
+earlier edges tested by their lengths.
 
-The bound fails on scanned surfaces, with a hole, or under a threshold. There the pass tries a prefix and checks that each longer edge
-has a witness (M29). On the Stanford dragon with 22,998 points a search among the 32 nearest neighbours left 73 of 176.8 million pairs
+The last class often dies well before that end. So the pass first tries a shorter prefix and checks that each longer edge has a witness
+(M29), which took the same input to 1.34 s. The trial also serves where the cover certifies nothing below the threshold or the radius, as on
+scanned surfaces and clouds with a hole. On the Stanford dragon with 22,998 points a search among the 32 nearest neighbours left 73 of 176.8 million pairs
 undecided, the longest near the end, which would have cost nearly the full stream. The few that miss are now searched among all points.
 
 For H2 and above the end lies at the covering radius over 1 − J, with J a constant of the degree (M31). The bound is sharp (M32), so there
@@ -109,6 +110,8 @@ time went: on 10,000 MNIST images 39 s from the points and 3.8 s from the matrix
 | The same filter sized by the live sets | rebuilt all the time, 13.1 to 24.8 s | a rebuild only after enough insertions |
 | H1 through the general pass | faster on 16 of 19 inputs, slower on three, with a higher peak on most | H1 keeps its own pass |
 | Class matrices in memory of their own | the fastest version, with a 6% higher peak that the input does not bound | matrices laid over the used part of the slab |
+| The vertex a link folds onto as the first triangle of its star | wrong bars on 2,000 points in a cube | the first triangle keeps its place in the order; that vertex serves only the certificate |
+| Counts of live simplices for each edge in 32 bits | they overflow: a graph of 18 parts puts 2³² live simplices on one edge at H17 | 64 bits |
 | Asking at each edge whether to switch to class matrices | 1 to 4% slower on inputs that never switch | asked once in 4,096 edges |
 | Rows of a float32 matrix widened into doubles | up to 8% slower: a row of 5,000 doubles fills the L1 cache | loops compiled for each type |
 | Looking for safe edges in every band | up to 11% slower where few are safe | a pause where a band keeps over half |

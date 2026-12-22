@@ -8126,8 +8126,8 @@ private:
         return isCone(j);
     }
 
-    // the link of ab in H_j, with the edge xy just joined between two of its vertices: the link keeps its homotopy
-    // type if the link of xy within it (their common neighbours there) is a cone (1.24, Lemma 1 one degree down)
+    // the link of ab in H_j, with the edge xy just joined between two of its vertices: the link stays
+    // acyclic if the link of xy within it (their common neighbours there) is a cone (M86)
     bool hasConeLink(int a, int b, int64_t j, int x, int y)
     {
         const uint64_t *rowA = getEarlierRow(a, j, row_a.data());
@@ -8201,7 +8201,7 @@ private:
         cascade.push_back({a, b, j});
     }
 
-    // whether the flag complex of the link of ab in H_j is dismantled, so contractible (Lemma 3);
+    // whether the flag complex of the link of ab in H_j is dismantled, so contractible (M18);
     // apex receives a vertex of the link joined to all its others, if the anchor is one
     bool isCertified(int a, int b, int64_t j, int &apex)
     {
@@ -8452,8 +8452,8 @@ class Coboundary
     // with no certified end the first trial holds about 64 edges a point: the Stanford dragon (23,000 points)
     // has 1.5 million there, and its last class dies by the fourth step
     static constexpr size_t TRIAL_DEGREE = 64;
-    // the points a search past the candidates may read in all, one for every 32 edges: the dragon's 73 pairs
-    // without a witness among the candidates need at most 73 n, a thirtieth of its 5.7 million
+    // the points a search past the candidates may read in all, one for every 32 edges: few pairs have
+    // no witness among the candidates, and each of them reads at most n
     static constexpr size_t RESCUE_SHARE = 32;
 #endif
     // the shares of the certified end tried before the planned prefix, each going on from the last: on cubes of
