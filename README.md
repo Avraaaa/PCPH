@@ -14,15 +14,72 @@ PCPH mainly uses cohomology with clearing and apparent pairs (Ripser) and active
 
 ## Build
 
-PCPH needs CMake 3.21 and GCC with C++20 support. The tests also need Python 3.11 and require no extra packages. I developed PCPH with GCC 15.2 (MSYS2 UCRT64) on Windows 11. The workflow in `.github/workflows/ci.yml` builds and tests it with GCC on Linux and Windows. Clang has not been tried. MSVC does not accept the options the build uses.
+You build PCPH from source. The steps below take you from an empty machine to a first result.
+
+### 1. Install the tools
+
+You need Git, CMake (3.21 or newer) and GCC with C++20 support. I recommend GCC 13 or newer, because PCPH is not tested with older versions. The tests also need Python (3.11 or newer), without any extra packages.
+
+**Linux (Ubuntu 24.04).** Open a terminal and run:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+sudo apt update
+sudo apt install git build-essential cmake python3
+```
+
+**Windows.** Install [MSYS2](https://www.msys2.org). Then open **MSYS2 UCRT64** from the Start menu and run:
+
+```sh
+pacman -S --needed git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-python
+```
+
+Use this same window for all the steps below.
+
+### 2. Download and build PCPH
+
+```sh
+git clone https://github.com/Avraaaa/PCPH.git
+cd PCPH
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPCPH_BUILD_TESTS=OFF
+cmake --build build --parallel 2
+```
+
+On Windows, add `-G Ninja` to the end of the first `cmake` command. The finished program is `build/bin/ph_cli` (`ph_cli.exe` on Windows).
+
+### 3. Try it
+
+Make a small file with the four corners of a square, and run PCPH on it:
+
+```sh
+printf '0 0\n1 0\n1 1\n0 1\n' > square.txt
+build/bin/ph_cli square.txt
+cat all_intervals
+```
+
+The last line should be:
+
+```text
+H1 : (1, 1.4142135623730951)
+```
+
+This is the loop around the square. It appears at length 1, when the four sides join up. It is filled in at length √2, when the diagonals arrive.
+
+### 4. Run the tests (optional)
+
+```sh
+cmake -S . -B build -DPCPH_BUILD_TESTS=ON
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-On Windows, add `-G Ninja` or `-G "MinGW Makefiles"` to the first command. Make sure `g++` is on the path. One compiler process can take 1 GB, so choose the number of parallel jobs to fit your memory. `-DPCPH_BUILD_TESTS=OFF` builds only the program, library and example. By default, the build tunes PCPH for the processor it runs on. Use `-DPCPH_NATIVE=OFF` to turn off that tuning. The source compiles only on little-endian systems where `float` is a 32-bit IEEE 754 number.
+The tests take about 6 minutes on my PC.
+
+### If something goes wrong
+
+- **The computer runs out of memory while building.** One compiler process can take 1 GB. Use a smaller number after `--parallel`.
+- **The program does not start on another computer.** By default, the build tunes PCPH for the processor it runs on. Add `-DPCPH_NATIVE=OFF` to the first `cmake` command and build again.
+- **You use another compiler.** I develop PCPH with GCC 15.2 on Windows 11, and `.github/workflows/ci.yml` tests it with GCC on Linux and Windows. Clang has not been tried. MSVC does not accept the options the build uses.
+- **You use an unusual system.** The source compiles only on little-endian systems where `float` is a 32-bit IEEE 754 number.
 
 ## Command line
 
