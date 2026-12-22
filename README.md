@@ -88,10 +88,10 @@ and link `pcph::pcph`. The interface is experimental and may change. It does not
 - `differential`: builds that are each forced onto one path of the engine, all against the plain boundary reduction. Inputs include ties, duplicate
   points, degenerate clouds, thresholds at an edge length, sparse and dense graphs, and degrees up to 12.
 
-All use fixed seeds. A random case that fails prints its seed and number. Longer runs, and a comparison with Ripser built by `bench/build.py`:
+All use fixed seeds. A random case that fails prints its seed and number. Longer runs, and a comparison with a Ripser you have built:
 
 ```sh
-python tests/differential.py 500 2 --jobs 4 --ripser build/bin/ripser
+python tests/differential.py 500 2 --jobs 4 --ripser path/to/ripser
 python tests/theory.py 4000 2
 ```
 

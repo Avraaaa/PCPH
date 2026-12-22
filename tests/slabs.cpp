@@ -1,6 +1,6 @@
 // the h1 slabs against a plain sort: for every cap, the slabs joined must be exactly the edges in
 // (value, key) order, and none may hold more than the cap
-// build: bench/build.py (checked build, -DHOMOLOGY_NO_MAIN); run by tests/differential.py
+// built and run by tests/CMakeLists.txt, as a checked build
 #define HOMOLOGY_NO_MAIN
 #include "../src/homology.cpp"
 

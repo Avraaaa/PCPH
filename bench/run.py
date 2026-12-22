@@ -5,9 +5,9 @@
 """Benchmark: median wall time and peak memory of fresh processes, plus a barcode check.
 
 Usage: uv run bench/run.py [--large | --real | --stress | --ml] [--matrix] [--reps N] [--only SUBSTRING]
-       [--engines ours,ours:base,ripser,redzed,redzed:prep,perseus,euclideanph1,gudhi,giotto,dory]
-Windows only, as it reads peak memory from the Windows API. ph_cli comes from the CMake build, the other programs
-from bench/build.py, both in build/bin. --large runs the large tier instead, three repetitions by default; --real the real point clouds
+       [--engines ours,ours:base,ripser,redzed,redzed:prep,perseus,gudhi,giotto]
+Windows only, as it reads peak memory from the Windows API. ph_cli comes from the CMake build; the other programs are
+built beside it in build/bin, as docs/benchmarks.md says. --large runs the large tier instead, three repetitions by default; --real the real point clouds
 that bench/real.py downloads (Otter et al.'s benchmark and the Stanford scans), three by default; --stress other
 shapes, higher dimensions and degrees, and edge cases, three by default; --ml the machine-learning clouds that
 bench/ml.py makes (digits, MNIST, Fashion-MNIST, CIFAR-10, hidden-layer activations, natural image patches), three
@@ -19,8 +19,7 @@ Time is the median over the repetitions; peak memory is the highest peak working
 Datasets and run output go to out/bench, which git ignores.
 GUDHI and giotto-ph run in a Python environment made once in out/bench/pyenv (bench/python_engines.py), with
 the enclosing radius, computed here and not timed, as their threshold, as Ripser and this engine use it;
-their time includes starting Python and the imports (the call alone is shown as 'call'). EuclideanPH1
-computes H1 only, so only its H1 bars are compared.
+their time includes starting Python and the imports (the call alone is shown as 'call').
 RedZeD's program reads only distances, so it is handed the float32 lower triangle of a point cloud computed here,
 not timed; redzed:prep times on its own what a RedZeD user runs first, the formula of the README's
 rz.pairwise_distances on one thread, below the diagonal only (half its work), and writing the file, which it then
@@ -40,7 +39,7 @@ if os.name != 'nt':
 ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# every engine on one core: dory and giotto-ph use OpenMP
+# every engine on one core: giotto-ph can use OpenMP
 os.environ['OMP_NUM_THREADS'] = '1'
 BIN = os.path.join(ROOT, 'build', 'bin')
 EXAMPLES = os.path.join(ROOT, 'external', 'competitors', 'ripser', 'examples')
@@ -135,26 +134,24 @@ LARGE = [
     ('cube R3 16000 d1', lambda: generated('cube16000', lambda rng: rng.uniform(size=(16000, 3))), 'points', 1, None,
      ('gudhi', 'giotto')),
     # gudhi and giotto-ph hold every edge up to the radius, about 380 million here: several GB
-    # dory too holds every edge up to the radius, 16 bytes each at least: past 8 GB from here
     # perseus took 1.2 GB on cube 8,000 and grows as n^2: about 19 GB here
     ('cube R3 32000 d1', lambda: generated('cube32000', lambda rng: rng.uniform(size=(32000, 3))), 'points', 1, None,
-     ('ripser', 'gudhi', 'giotto', 'dory', 'perseus')),
+     ('ripser', 'gudhi', 'giotto', 'perseus')),
     # redzed's matrix and edges would take about 26 GB
     ('cube R3 64000 d1', lambda: generated('cube64000', lambda rng: rng.uniform(size=(64000, 3))), 'points', 1, None,
-     ('ripser', 'redzed', 'gudhi', 'giotto', 'dory', 'perseus')),
+     ('ripser', 'redzed', 'gudhi', 'giotto', 'perseus')),
     ('cube R3 128000 d1', lambda: generated('cube128000', lambda rng: rng.uniform(size=(128000, 3))), 'points', 1,
-     None, ('ripser', 'redzed', 'gudhi', 'giotto', 'dory', 'perseus')),
+     None, ('ripser', 'redzed', 'gudhi', 'giotto', 'perseus')),
     ('cube R3 256000 d1', lambda: generated('cube256000', lambda rng: rng.uniform(size=(256000, 3))), 'points', 1,
-     None, ('ripser', 'redzed', 'gudhi', 'giotto', 'dory', 'perseus')),
-    # past the certified end of h2 and h3; ripser, gudhi, giotto-ph and dory hold every triangle up to
+     None, ('ripser', 'redzed', 'gudhi', 'giotto', 'perseus')),
+    # past the certified end of h2 and h3; ripser, gudhi and giotto-ph hold every triangle up to
     # the radius, billions here
     ('cube R3 4000 d2', lambda: generated('cube4000', lambda rng: rng.uniform(size=(4000, 3))), 'points', 2, None,
-     ('ripser', 'gudhi', 'giotto', 'dory')),
+     ('ripser', 'gudhi', 'giotto')),
     ('cube R3 8000 d2', lambda: generated('cube8000', lambda rng: rng.uniform(size=(8000, 3))), 'points', 2, None,
-     ('ripser', 'redzed', 'gudhi', 'giotto', 'dory')),
+     ('ripser', 'redzed', 'gudhi', 'giotto')),
     ('cube R3 16000 d2', lambda: generated('cube16000', lambda rng: rng.uniform(size=(16000, 3))), 'points', 2, None,
-     ('ripser', 'redzed', 'gudhi', 'giotto', 'dory')),
-    # dory computes h1 and h2 only, which its adapter reports
+     ('ripser', 'redzed', 'gudhi', 'giotto')),
     ('cube R3 2000 d3', lambda: generated('cube2000', lambda rng: rng.uniform(size=(2000, 3))), 'points', 3, None,
      ('ripser', 'redzed', 'gudhi', 'giotto')),
     ('cube R3 4000 d3', lambda: generated('cube4000', lambda rng: rng.uniform(size=(4000, 3))), 'points', 3, None,
@@ -231,12 +228,11 @@ REAL = [
     # perseus took 1.2 GB on cube 8,000 and grows as n^2: about 10 GB here
     ('dragon 22998 d1', lambda: real('dragon22998'), 'points', 1, None, ('perseus',)),
     # a float matrix of 2.6 GB, and every edge (about 450 million) for the others: past 8 GB
-    # euclideanph1 took 3.7 GB on the dragon of 22,998 points and grows faster than the points
     ('bunny 35947 d1', lambda: real('bunny35947'), 'points', 1, None,
-     ('ripser', 'redzed', 'gudhi', 'giotto', 'euclideanph1', 'dory', 'perseus')),
+     ('ripser', 'redzed', 'gudhi', 'giotto', 'perseus')),
     # 3.5 billion edges under the radius
     ('dragon 100250 d1', lambda: real('dragon100250'), 'points', 1, None,
-     ('ripser', 'redzed', 'gudhi', 'giotto', 'euclideanph1', 'dory', 'perseus')),
+     ('ripser', 'redzed', 'gudhi', 'giotto', 'perseus')),
 ]
 
 
@@ -512,41 +508,6 @@ def enclosingRadius(path):
     return best
 
 
-def euclideanInput(path):
-    csv = path[:-len('.txt')] + '.csv'
-    if not os.path.exists(csv) or os.path.getmtime(csv) < os.path.getmtime(path):
-        np.savetxt(csv, np.loadtxt(path, ndmin=2), fmt='%.17g', delimiter=',')
-    return csv
-
-
-def euclideanBars(cwd):
-    found = collections.defaultdict(list)
-    for line in open(os.path.join(cwd, 'out.txt')):
-        birth, death = map(float, line.split(','))
-        if death > birth:
-            found[1].append((birth, death))
-    return found
-
-
-def doryBars(cwd, maxDim):
-    found = collections.defaultdict(list)
-    # h0 is a line of deaths, each born at 0; the components left have no line
-    deaths = [float(x) for x in open(os.path.join(cwd, 'dory_H0_pers_data.txt')).read().split(',') if x.strip()]
-    found[0] = [(0.0, death) for death in deaths if death > 0.0]
-    points = sum(1 for line in open(os.path.join(cwd, 'dory_points')) if line.strip())
-    found[0] += [(0.0, math.inf)] * (points - len(deaths))
-    for dim in range(1, maxDim + 1):
-        name = os.path.join(cwd, f'dory_H{dim}_pers_data.txt')
-        if os.path.exists(name):
-            for line in open(name):
-                if line.strip():
-                    birth, death = (float(x) for x in line.split(','))
-                    death = math.inf if death < 0 else death
-                    if death > birth:
-                        found[dim].append((birth, death))
-    return found
-
-
 def perseusBars(cwd, maxDim):
     found = collections.defaultdict(list)
     for dim in range(maxDim + 1):
@@ -562,10 +523,6 @@ def perseusBars(cwd, maxDim):
     return found
 
 
-def h1Only(bars):
-    return {1: bars.get(1, [])}
-
-
 def callTime(cwd):
     for line in open(os.path.join(cwd, 'stdout')):
         if line.startswith('CALL '):
@@ -573,7 +530,7 @@ def callTime(cwd):
     return None
 
 
-ENGINES = ('ours', 'ripser', 'redzed', 'redzed:prep', 'perseus', 'gudhi', 'giotto', 'dory', 'euclideanph1')
+ENGINES = ('ours', 'ripser', 'redzed', 'redzed:prep', 'perseus', 'gudhi', 'giotto')
 
 
 def commands(engine, path, kind, maxDim, threshold):
@@ -601,33 +558,6 @@ def commands(engine, path, kind, maxDim, threshold):
         radius = threshold if threshold is not None else enclosingRadius(path) * (1 + 1e-12)
         script = os.path.join(ROOT, 'bench', 'python_engines.py')
         return [pythonEngines(), script, engine, path, str(maxDim), repr(radius)], redzedBars
-    if engine == 'dory':
-        # point clouds in h1 or h2, as its scripts run it: with no h1 it opens an output it never named; the
-        # copy built here keeps the edges whose squared length is at most the threshold's square, so the radius
-        # is rounded outward as for gudhi, where the edges past it change nothing; it sums the squares in its own
-        # order, which gcc may fuse, so an edge within a rounding of a given threshold can fall either side
-        # whatever the test: that would show as a barcode mismatch, not pass unseen
-        if kind != 'points' or maxDim not in (1, 2):
-            return None, 'H1 or H2 of point clouds only'
-        if not os.path.exists(os.path.join(BIN, 'dory.exe')):
-            return None, 'not built: clone nihcompmed/Dory into external/competitors/Dory'
-        radius = threshold if threshold is not None else enclosingRadius(path) * (1 + 1e-12)
-        csv = euclideanInput(path)
-        cwd = os.path.join(WORK, 'run-dory')
-        # an earlier run's bars must not be read as this one's
-        shutil.rmtree(cwd, ignore_errors=True)
-        os.makedirs(cwd)
-        # the parser counts the points for the components that never die
-        open(os.path.join(cwd, 'dory_points'), 'w').write(open(csv).read())
-        # one thread, as every engine here
-        return [os.path.join(BIN, 'dory.exe'), csv, repr(radius), '1', '1', 'dory_', str(maxDim), '0', '0', '1'], \
-            lambda cwd: doryBars(cwd, maxDim)
-    if engine == 'euclideanph1':
-        # 3D point clouds and the full H1 filtration only: its predicates read three coordinates
-        if kind != 'points' or threshold is not None or maxDim < 1 or np.loadtxt(path, ndmin=2).shape[1] != 3:
-            return None, 'H1 of 3D point clouds only'
-        # its second argument is the neighbours per point it starts from; 0 takes its default, the root of n
-        return [os.path.join(BIN, 'euclideanph1.exe'), euclideanInput(path), '0'], euclideanBars
     if engine == 'perseus':
         # Perseus 6 (Nanda), over Z/2 as the others, on one thread; its other defaults, edge collapse included, are
         # kept
@@ -714,26 +644,18 @@ def main():
                 print(f'{name:18} {engine:8} {statistics.median(times):9.3f} {spread:9.3f} {peak:9.1f}  distances only'
                       f'{note}', flush=True)
                 continue
-            # the first full barcode is the reference; euclideanph1's h1 alone is only compared with it
-            if reference is None and engine != 'euclideanph1':
-                reference, referenceEngine = found, engine
+            # the first barcode is the reference
             if reference is None:
-                print(f'{name:18} {engine:8} {statistics.median(times):9.3f} {max(times) - min(times):9.3f} '
-                      f'{peak:9.1f}  h1 only, put a full engine first to compare', flush=True)
-                continue
+                reference, referenceEngine = found, engine
             exact = engine.startswith('ours') and referenceEngine.startswith('ours')
             # ripser and giotto-ph compute point distances in float32
-            loose = {'ripser', 'giotto', 'gudhi', 'dory'} & {engine, referenceEngine}
+            loose = {'ripser', 'giotto', 'gudhi'} & {engine, referenceEngine}
             # in units of the input's size, so that a cloud scaled by 1e-9 is not compared at 1e-9
             absolute = (1e-6 if loose and kind == 'points' else 1e-9) * size
-            # euclideanph1 gives h1 alone: compare h1 on both sides, whichever ran first
-            pair = (found, reference)
-            if 'euclideanph1' in (engine, referenceEngine):
-                pair = (h1Only(found), h1Only(reference))
             # float32 rounding of a distance: about 2^-24 relative per coordinate term, so 4 * 2^-24 * sqrt(d)
             # one float32 matrix for every engine: nothing is rounding, so no bar is let go
             slack = 4 * 2.0 ** -24 * math.sqrt(width) if loose and kind != 'binary' else 0.0
-            agree, forgiven = same(*pair, exact, absolute, slack)
+            agree, forgiven = same(found, reference, exact, absolute, slack)
             check = 'same bars' if agree else 'BARS DIFFER'
             differ += not agree
             if agree and forgiven:

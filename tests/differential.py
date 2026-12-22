@@ -20,7 +20,7 @@ parser = argparse.ArgumentParser(description='every path of the engine against t
 parser.add_argument('cases', nargs='?', type=int, default=500)
 parser.add_argument('seed', nargs='?', type=int, default=1)
 parser.add_argument('--bin', default=os.path.join(ROOT, 'build', 'bin'))
-parser.add_argument('--ripser', help='a Ripser that prints its values whole, as bench/build.py makes it')
+parser.add_argument('--ripser', help='a Ripser program, built from its own repository')
 parser.add_argument('--jobs', type=int, default=4, help='programs run at once')
 parser.add_argument('--case', type=int, help='run this random case alone')
 parser.add_argument('--only', help='run one part: cases, or a check such as budget or masks')

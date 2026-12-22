@@ -345,7 +345,6 @@ The benchmark script reads peak memory through the Windows API, so it runs on Wi
 
 ```sh
 cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4
-uv run bench/build.py ripser redzed perseus
 uv run bench/ml.py
 uv run bench/real.py
 uv run bench/run.py --engines ours,ripser,redzed,perseus
@@ -365,7 +364,18 @@ git clone https://github.com/nkershaw01/RedZeD external/competitors/redzed
 git clone https://github.com/viditnanda/perseus external/competitors/perseus
 ```
 
-`bench/build.py` can also build Dory and EuclideanPH1, which were used in early comparisons and are in none of the tables.
+They were built with the flags of this engine, into the folder of `ph_cli`:
+
+```sh
+FLAGS="-O3 -march=native -DNDEBUG -static --param inline-unit-growth=1000"
+g++ -std=c++11 $FLAGS external/competitors/ripser/ripser.cpp -o build/bin/ripser
+g++ -std=c++17 $FLAGS external/competitors/redzed/python/cpp/redzed.cpp -o build/bin/redzed -lpsapi
+g++ -std=c++17 -O3 -march=native -static --param inline-unit-growth=1000 -pthread -Iexternal/competitors/perseus/include external/competitors/perseus/src/perseus.cpp -o build/bin/perseus
+```
+
+The copy of Ripser had two changes that do not touch its algorithm. It printed values with all digits of a float32, as six digits can turn a short bar
+into an empty one. On Windows it opened binary matrices in binary mode and stopped at the last whole value. Without the first change the comparison
+of bars can report short ones as missing; without the second Ripser cannot read binary matrices on Windows.
 
 **Data.** Generated clouds come from fixed seeds. Three inputs of the main suite are example files of Ripser, read from its clone. `uv run bench/real.py`
 downloads the Stanford scans (Stanford Computer Graphics Laboratory, for research use with credit) and the point clouds of Otter et al. (2017).
