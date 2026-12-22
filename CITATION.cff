@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use this software in research or benchmarks, please cite it below."
+title: "PCPH: Single-threaded Z/2 Vietoris-Rips persistent homology"
+type: software
+version: "0.1.0"
+date-released: "2026-12-22"
+license: MIT
+repository-code: "https://github.com/Avraaaa/PCPH"
+authors:
+  - family-names: Choudhury
+    given-names: Arithro
+    affiliation: "Institute of Information Technology, University of Dhaka"
