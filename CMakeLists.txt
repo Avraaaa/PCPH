@@ -30,8 +30,7 @@ if(PCPH_STATIC)
     target_link_options(pcph_flags INTERFACE -static)
 endif()
 
-# the command line is the engine itself
-add_executable(ph_cli src/homology.cpp)
+add_executable(ph_cli src/main.cpp)
 target_link_libraries(ph_cli PRIVATE pcph_flags)
 
 add_library(pcph STATIC src/pcph.cpp)

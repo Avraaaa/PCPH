@@ -1,8 +1,7 @@
 // the h1 slabs against a plain sort: for every cap, the slabs joined must be exactly the edges in
 // (value, key) order, and none may hold more than the cap
 // built and run by tests/CMakeLists.txt, as a checked build
-#define HOMOLOGY_NO_MAIN
-#include "../src/homology.cpp"
+#include "../src/engine.hpp"
 
 #include <numbers>
 #include <random>

@@ -35,8 +35,6 @@
 #include <utility>
 #include <vector>
 
-#define HOMOLOGY_NO_MAIN
-
 namespace pcph::engine
 {
 namespace
@@ -45,7 +43,7 @@ namespace
 // a stream without a buffer changes its state
 thread_local std::ostream cout(nullptr);
 
-#include "homology.cpp"
+#include "engine.hpp"
 }
 }
 

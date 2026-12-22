@@ -19,7 +19,7 @@ function(add_checked name source)
     target_link_libraries(${name} PRIVATE pcph_checks)
 endfunction()
 
-set(ENGINE ${PROJECT_SOURCE_DIR}/src/homology.cpp)
+set(ENGINE ${PROJECT_SOURCE_DIR}/src/main.cpp)
 
 # slabs of a few edges, so that every test input streams its h1 pass through many of them
 add_checked(ph_cli_check ${ENGINE} HOMOLOGY_SLAB_EDGES=64 HOMOLOGY_H1_LISTS HOMOLOGY_STAR_MIN=1)

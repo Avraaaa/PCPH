@@ -1,6 +1,6 @@
 # The mathematics of the engine
 
-This file holds the definitions, lemmas and theorems behind the homology passes of `src/homology.cpp`. They are stated for every degree
+This file holds the definitions, lemmas and theorems behind the homology passes of `src/engine.hpp`. They are stated for every degree
 where they hold. Each one has a proof. Most have a small example and say what breaks without a hypothesis. The status notes say what is known about where
 a result comes from. The statements are numbered M1 to M88. Comments in the source use the same numbers.
 
