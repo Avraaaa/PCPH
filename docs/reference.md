@@ -202,7 +202,7 @@ The papers `math.md` cites for a single lemma are listed there, in section 12.
 - de Silva, Vejdemo-Johansson, *Persistent cohomology and circular coordinates*, 2009, [arXiv 0905.4887](https://arxiv.org/abs/0905.4887).
 - Dey, Fan, Wang, *Computing topological persistence for simplicial maps*, 2014, [arXiv 1208.5018](https://arxiv.org/abs/1208.5018).
 - Dochtermann, Matsushita, *Simple homotopy of flag simplicial complexes and contractible contractions of graphs*, 2025, [arXiv 2312.10976](https://arxiv.org/abs/2312.10976).
-- Dragan, Habib, Viennot, *Revisiting radius, diameter, and all eccentricity computation in graphs through certificates*, 2018, version 1, [arXiv 1803.04660v1](https://arxiv.org/abs/1803.04660v1). Later versions have another title and numbering.
+- Dragan, Habib, Viennot, *Revisiting radius, diameter, and all eccentricity computation in graphs through certificates*, 2018, version 1, [arXiv 1803.04660v1](https://arxiv.org/abs/1803.04660v1). Later versions have another title, another numbering and Ducoffe as a further author.
 - Glisse, Pritam, *Swap, shift and trim to edge collapse a filtration*, 2022, [arXiv 2203.07022](https://arxiv.org/abs/2203.07022).
 - González-Díaz, Medrano, Sánchez-Peláez, Real, *Simplicial perturbation techniques and effective homology*, 2006.
 - Har-Peled, Mendel, *Fast construction of nets in low dimensional metrics and their applications*, 2005, [arXiv cs/0409057](https://arxiv.org/abs/cs/0409057).

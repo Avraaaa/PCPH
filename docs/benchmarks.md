@@ -26,8 +26,9 @@ The commits are those of this repository. Sessions A to C ran the same engine so
   Without a threshold in the name of the input, all stop at the enclosing radius. GUDHI and giotto-ph are given that radius, computed beforehand and not timed.
 - **Same bars.** The script matches the bars of every program one to one with those of this engine. Two builds of this engine must agree exactly. For the
   others the ends may differ by 2·10⁻⁵ of their value and a small absolute amount, also when all read one matrix.
-  From points, where some programs compute in float32, a bar shorter than that rounding may be missing on one side. "Same bars" below means that this
-  comparison passed on every run that finished. It says nothing about runs that did not.
+  From points, where some programs compute in float32, a bar shorter than that rounding may be missing on one side. A program is
+  run several times for its time, and the bars of its last run are compared. "Same bars" below means that this passed for every program and input that
+  finished. It says nothing about the others.
 - **Python.** GUDHI and giotto-ph are Python modules. Their time includes starting Python; the time of their own call follows a slash.
 - **RedZeD reads distances only.** It is handed a float32 matrix that was computed beforehand and not timed, while the others start from the points. This
   favours RedZeD. The tables of its distance step and of one common matrix in session C correct for it.
@@ -48,10 +49,10 @@ holos was not run.
 
 ## Session D: version 0.1.0
 
-Commit `e151100`; the release changes no source of the engine after it. Compared with Ripser, RedZeD and Perseus on the main suite, and with RedZeD and
+Commit `e151100`; the release changes only comments of the engine after it. Compared with Ripser, RedZeD and Perseus on the main suite, and with RedZeD and
 Perseus on the rest. The names are those `bench/run.py` prints. The seconds of RedZeD leave out the distances it was handed.
 
-Every run that finished gave the same bars. "Level" is a difference of at most 5% or 1 ms.
+Every program gave the same bars on every input it finished, compared as said above. "Level" is a difference of at most 5% or 1 ms.
 
 | Inputs | Rows | PCPH fastest | Level | Lost |
 | --- | --- | --- | --- | --- |

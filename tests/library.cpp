@@ -178,8 +178,8 @@ int main()
     check("a pair listed twice", getBars(pcph::fromEdges(2, {{0, 1, 3}, {1, 0, 2}})) ==
                                      Bars({{0, 0, 2}, {0, 0, INFINITE}}));
 
-    check("a small scale", getBars(pcph::fromPoints({{0}, {1e-150}})) == Bars({{0, 0, 1e-150}, {0, 0, INFINITE}}));
-    check("a large scale", getBars(pcph::fromPoints({{0}, {1e150}})) == Bars({{0, 0, 1e150}, {0, 0, INFINITE}}));
+    check("a small scale", getBars(pcph::fromPoints({{0}, {2e-154}})) == Bars({{0, 0, 2e-154}, {0, 0, INFINITE}}));
+    check("a large scale", getBars(pcph::fromPoints({{0}, {1.3e154}})) == Bars({{0, 0, 1.3e154}, {0, 0, INFINITE}}));
 
     const double nan = numeric_limits<double>::quiet_NaN();
     for (int maxDim : {0, 1, 2})
@@ -188,7 +188,7 @@ int main()
                           {
                               pcph::Options wide;
                               wide.max_dim = maxDim;
-                              pcph::fromPoints({{0}, {1e200}}, wide);
+                              pcph::fromPoints({{0}, {1.4e154}}, wide);
                           });
     }
     refuse<length_error>("too many vertices", [] { pcph::fromEdges(numeric_limits<int>::max(), {}); });

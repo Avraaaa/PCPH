@@ -31,8 +31,8 @@ ctest --test-dir build --output-on-failure
 
 On Windows add `-G Ninja` or `-G "MinGW Makefiles"` to the first command, with `g++` on the path. One compiler process can take 1 GB, so choose the
 number of parallel jobs to fit the memory. `-DPCPH_BUILD_TESTS=OFF` builds only the program, library and example. The default build is tuned for the
-processor it runs on; `-DPCPH_NATIVE=OFF` leaves that
-out. The binary format needs a little-endian machine.
+processor it runs on; `-DPCPH_NATIVE=OFF` leaves that out. The source compiles only where numbers are little-endian and `float` is a 32-bit IEEE 754
+number.
 
 ## Command line
 
@@ -50,7 +50,7 @@ build/bin/ph_cli points.txt --maxdim 2
 | `--threshold T` | largest edge length |
 | `--weights FILE` | one weight ≥ 0 a line for each vertex: births move to 2w, edges to max(d + w(u) + w(v), 2w(u), 2w(v)); not for edge lists |
 | `--cycles` | also write a representative cycle for each H1 bar longer than 10⁻⁶ |
-| `--short-rings K` | with `--cycles`, a cycle of fewest edges through the birth edge for the K infinite H1 bars born first |
+| `--short-rings K` | with `--cycles`, for up to K infinite H1 bars, those born first, a cycle of fewest edges among the birth edge and the edges before it; the boundary engine ignores it |
 | `--memory MiB` | target for the working memory of the H1 pass of a point cloud, not a hard limit |
 | `--engine boundary` | plain boundary reduction, slow, used as a reference by the tests |
 
@@ -122,8 +122,8 @@ Perseus on 3, and slower than RedZeD on 6, all in H1. With one distance matrix f
 - `--memory` sizes the edge stream only. The state of the reduction is not bounded.
 - The certified early end uses coordinates and works in up to three dimensions. Elsewhere the H1 pass tries a shorter prefix or reads the
   whole filtration.
-- Squares of coordinate differences are taken in double. Differences below about 10⁻¹⁵⁰ lose digits or count as zero, and those past about 10¹⁵⁰ are
-  refused.
+- Lengths from points are square roots of sums taken in double. Where a square falls below the smallest normal double, for differences under about
+  1.5·10⁻¹⁵⁴, digits are lost or the difference counts as zero. A length whose square overflows, past about 1.3·10¹⁵⁴, is refused.
 - Simplex indices are 64-bit. Inputs whose degree and size need more are refused.
 - The proofs in `docs/math.md` have not been peer reviewed.
 

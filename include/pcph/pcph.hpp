@@ -43,8 +43,8 @@ public:
 // the simplex indices, and bad_alloc when memory runs out; calls from several threads do not affect each other
 
 // one row of coordinates a point, all of the same size, with euclidean distances
-// squares of differences are taken in double: a difference below about 1e-150 loses digits or counts as zero, and
-// one past about 1e150 is refused
+// squares are summed in double: a difference below about 1.5e-154 loses digits or counts as zero, and a length
+// past about 1.3e154 is refused
 std::vector<Interval> fromPoints(const std::vector<std::vector<double>> &points, const Options &options = {});
 
 // the lower triangle of a distance matrix, row by row, without the diagonal; one vertex if empty
