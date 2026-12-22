@@ -41,7 +41,7 @@ def buildRedzed():
 
 
 def buildPerseus():
-    # its Makefile's flags, static and without the cap; this takes minutes
+    # its Makefile's flags, static and with more inlining; this takes minutes
     compile('c++17', ['-O3', '-march=native', '-static', *INLINE, '-pthread', f'-I{os.path.join(PERSEUS, "include")}'],
             os.path.join(PERSEUS, 'src', 'perseus.cpp'), 'perseus')
 

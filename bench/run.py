@@ -573,6 +573,9 @@ def callTime(cwd):
     return None
 
 
+ENGINES = ('ours', 'ripser', 'redzed', 'redzed:prep', 'perseus', 'gudhi', 'giotto', 'dory', 'euclideanph1')
+
+
 def commands(engine, path, kind, maxDim, threshold):
     if kind == 'binary' and threshold is not None:
         # the largest float32 not past it, so that every engine, whichever precision it parses in, keeps the same
@@ -658,6 +661,9 @@ def main():
     parser.add_argument('--engines', default='ours,ripser,redzed')
     parser.add_argument('--limit', type=float, default=600)
     args = parser.parse_args()
+    wrong = [name for name in args.engines.split(',') if name not in ENGINES and not re.fullmatch(r'ours:\w+', name)]
+    if wrong:
+        parser.error(f'no engine {wrong[0]}: choose from {", ".join(ENGINES)} or ours:build')
     if args.matrix and args.large:
         # the float32 triangle of 64,000 points or more would not fit on disk or in memory
         sys.exit('--matrix is not for the large tier')
@@ -665,6 +671,7 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     print(f'{"dataset":18} {"engine":8} {"median s":>9} {"spread s":>9} {"peak MB":>9}  bars')
     tier = LARGE if args.large else REAL if args.real else STRESS if args.stress else ML if args.ml else DATASETS
+    differ = 0
     for name, make, kind, maxDim, threshold, *rest in tier:
         if args.only not in name:
             continue
@@ -728,12 +735,15 @@ def main():
             slack = 4 * 2.0 ** -24 * math.sqrt(width) if loose and kind != 'binary' else 0.0
             agree, forgiven = same(*pair, exact, absolute, slack)
             check = 'same bars' if agree else 'BARS DIFFER'
+            differ += not agree
             if agree and forgiven:
                 check += f' ({forgiven} below float32 precision let go)'
             sizes = {dim: len(bars) for dim, bars in sorted(found.items())}
             note = f' call {statistics.median(calls):.3f} s' if calls else ''
             print(f'{name:18} {engine:8} {statistics.median(times):9.3f} {spread:9.3f} {peak:9.1f}  {check} {sizes}'
                   f'{note}', flush=True)
+    if differ:
+        sys.exit(f'{differ} rows with other bars')
 
 
 main()
