@@ -67,25 +67,25 @@ int main()
 
 ## Tests
 
-`ctest` runs five suites.
+I wrote five test suites, and `ctest` runs them all.
 
-- `library` and `cli` check the interfaces and their errors. They also check small results worked out by hand or found by plain reduction.
+- `library` and `cli` check the interfaces and their errors. They also check small results that I worked out by hand or that come from plain reduction.
 - `slabs` checks the edge stream, spatial grid, cutoff and number reader against direct computations.
 - `theory` checks the statements in `docs/math.md` on small random filtrations.
-- `differential` forces each build onto one path through the engine and checks its results against plain boundary reduction. Inputs include ties, duplicate points, degenerate clouds, thresholds at an edge length, sparse and dense graphs, and degrees up to 12.
+- `differential` compares the normal build with plain boundary reduction. It does the same for special builds that I force onto one path through the engine. I included ties, duplicate points, degenerate clouds, thresholds at an edge length, sparse and dense graphs, and degrees up to 12.
 
-All suites use fixed seeds. When a random case fails, the test prints its seed and number. The commands below run longer tests and compare PCPH with Ripser. Build and modify Ripser as described in `docs/benchmarks.md`.
+I use fixed seeds in all the suites. If random cases fail, the test prints the seed and number of the first few so you can run them again. For longer runs and a comparison with Ripser, I use the commands below. You need to build Ripser first, with the changes I describe in `docs/benchmarks.md`.
 
 ```sh
 python tests/differential.py 500 2 --jobs 4 --ripser path/to/ripser
 python tests/theory.py 4000 2
 ```
 
-Agreement with plain reduction is evidence for the inputs tested. It is not a proof that the program is correct.
+When the results agree with plain reduction, that is evidence for the inputs I tested. It does not prove that the program is correct.
 
 ## Benchmarks
 
-These results come from one session on 22 December 2026 with this version of PCPH. The machine had a Ryzen 7 5700X, Windows 11 and g++ 15.2. Each result is the median of three or five runs of the whole process. Runs that passed 8 GiB were stopped. Each cell gives seconds, then peak memory in MiB.
+I ran these benchmarks on my PC in one session on 22 December 2026, with this version of PCPH. It has a Ryzen 7 5700X and Windows 11, and I used g++ 15.2. I timed the whole run of each program three or five times and took the median. I set a memory limit of 8 GiB and stopped any run that went over it. In each cell, the first number is the time in seconds and the second is the peak memory in MiB.
 
 | Input | PCPH | Perseus | RedZeD | Ripser |
 | --- | --- | --- | --- | --- |
@@ -97,7 +97,7 @@ These results come from one session on 22 December 2026 with this version of PCP
 | 2,000 CIFAR-10 images, H1 | 0.334, 86.0 | 6.11, 138 | 0.148, 34.1 | not run |
 | HIV sequences, 1,088 points, H1 | 0.120, 29.4 | 0.637, 36.5 | 0.047, 13.9 | not run |
 
-RedZeD reads only distances. I computed them ahead of time and left that step out of the timing. Of the 44 inputs in this session, PCPH was fastest on 35 and level with Perseus on 3. RedZeD was faster on the other 6, all in H1. When every program used the same distance matrix, PCPH was fastest on 22 of 23 and level on one. `docs/benchmarks.md` has every row, including timeouts and memory failures. It also covers earlier sessions with GUDHI and giotto-ph and explains how to repeat the benchmarks.
+RedZeD can only read distances, so I computed them for it first and did not count that time. I tested 44 inputs in this session. PCPH was fastest on 35 of them and level with Perseus on 3. RedZeD beat it on the other 6, all in H1. On 23 inputs I also gave PCPH, RedZeD and Perseus the same distance matrix. There PCPH was fastest on 22 and level on one. You can find every row in `docs/benchmarks.md`, including the timeouts and memory failures. I also put my earlier sessions with GUDHI and giotto-ph there, and the steps to repeat the benchmarks.
 
 ## Limitations
 
